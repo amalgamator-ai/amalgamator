@@ -2675,3 +2675,25 @@ def test_glibc_bug_prefixed_tests_are_recognised():
     path = "stdlib/bug-1234.c"
     assert identify_test_files([path]) == [path]
     assert _is_test_only_path(path) is True
+
+
+def test_phase_4b_prompt_names_absolute_result_paths(tmp_path):
+    """The fixer must not guess where its result files go.
+
+    A session that wrote `run_and_fix_success.txt` next to (not inside) the
+    output directory left the pipeline without a verdict and escalated a run
+    that had actually passed its build and tests.
+    """
+    from auto_bug_fix.phase_4b import gen_RunAndFixPrompt
+
+    prompt = gen_RunAndFixPrompt(
+        context="ctx",
+        build_command="make",
+        test_command="make test",
+        build_dir="/repo",
+        max_build_test_retries=5,
+        output_dir=str(tmp_path),
+    ).prompt()
+    assert str(tmp_path / "run_and_fix_success.txt") in prompt
+    assert str(tmp_path / "run_and_fix_failure.txt") in prompt
+    assert "<output_dir>/run_and_fix" not in prompt

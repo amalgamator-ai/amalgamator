@@ -503,7 +503,8 @@ def test_pre_red_facts_classify_paths(tmp_path):
     assert "single commit" in facts
     assert "A absent" in facts and "new.c" in facts
     assert "M diverged" in facts and "base.c" in facts
-    assert "M same" in facts and "same.c" in facts
+    # Identical paths collapse to a count: they need no inspection.
+    assert "identical on target and base" in facts
     assert "M absent" in facts and "moved.c" in facts
     assert "same name on target: other/moved.c" in facts
     # gone.c has no target equivalent: a genuine missing-package candidate.
@@ -737,3 +738,337 @@ def test_fused_pre_red_retries_once_when_result_missing(tmp_path):
     assert len(calls) == 2
     assert outcome is not None
     assert outcome["commit_type"] == "bug-fix"
+
+
+def test_pre_red_leftover_commit_is_salvaged_not_discarded(tmp_path):
+    """Build artifacts committed by the session are dropped, not the session.
+
+    A session that runs the project's build can commit files the build created.
+    The validator rejects those as unclaimed production changes; the salvage
+    rewinds only that one leftovers commit and restores the paths, keeping the
+    session's legitimate test port.
+    """
+    from auto_bug_fix.run_bug_fix import (
+        _salvage_pre_red_leftovers,
+        _validate_fused_pre_red,
+    )
+
+    rp, fix = _repo(tmp_path)
+    config = _config(rp, fix)
+    base = _sha(rp)
+    (Path(rp) / "tests").mkdir()
+    (Path(rp) / "tests" / "test_new.py").write_text("def test_x():\n    pass\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "test-port: session")
+    (Path(rp) / "artifacts").mkdir()
+    (Path(rp) / "artifacts" / "Makefile").write_text("generated\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "fused-pre-red: commit remaining pre-RED changes")
+
+    leftovers: list[str] = []
+    problems = _validate_fused_pre_red(
+        config, base, {"tests/test_new.py"}, leftovers=leftovers
+    )
+    assert problems and leftovers == ["artifacts/Makefile"]
+
+    assert _salvage_pre_red_leftovers(config, base, leftovers)
+    assert not (Path(rp) / "artifacts" / "Makefile").exists()
+    assert (Path(rp) / "tests" / "test_new.py").exists()
+    assert _validate_fused_pre_red(config, base) == []
+
+
+def test_test_runner_entry_point_counts_as_a_test_path(tmp_path):
+    """A test-port commit may carry the project's test runner.
+
+    PHP's fix adapts run-tests.php alongside its .phpt tests; treating the
+    runner as production rejected the whole pre-RED session and paid for the
+    legacy fallback (measured: 1,010 s + 809 s, 9.6 M tokens).
+    """
+    from auto_bug_fix.run_bug_fix import _is_test_only_path
+
+    assert _is_test_only_path("run-tests.php")
+    assert _is_test_only_path("runtests.py")
+    assert _is_test_only_path("run_test.sh")
+    assert not _is_test_only_path("runner.c")
+
+
+def test_leftovers_staging_excludes_the_in_repo_build_tree(tmp_path):
+    """Build output must not enter the leftovers commit.
+
+    glibc's session left 16,364 build paths; staging them made a huge commit
+    and forced a strip. Only session source changes belong in the commit.
+    """
+    from auto_bug_fix.run_bug_fix import _stage_session_leftovers
+
+    rp, fix = _repo(tmp_path)
+    config = _config(rp, fix)
+    config.build_dir = str(Path(rp) / "build")
+    (Path(rp) / "src.c").write_text("changed\n")
+    (Path(rp) / "build").mkdir()
+    (Path(rp) / "build" / "Makefile").write_text("generated\n")
+
+    _stage_session_leftovers(config)
+
+    import subprocess
+
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--name-only"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "src.c" in staged
+    assert "build/Makefile" not in staged
+
+
+def test_prereq_commit_may_carry_a_test_runner_change(tmp_path):
+    """Test-runner changes in a prereq commit are accepted, not fatal.
+
+    rsync's port needed `runtests.sh` updated with its prerequisite; the old
+    rule rejected the whole fused pre-RED session and the legacy fallback cost
+    5,980 s / 21 M tokens. Test paths cannot carry production changes.
+    """
+    from auto_bug_fix.run_bug_fix import _validate_fused_pre_red
+
+    rp, fix, mainline, side = _merge_repo(tmp_path)
+    config = _config(rp, fix)
+    base = _sha(rp)
+    (Path(rp) / "mainline_port.c").write_text("m\n")
+    (Path(rp) / "runtests.sh").write_text("# updated runner\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", f"prereq: {mainline} mainline")
+    assert _validate_fused_pre_red(config, base) == []
+
+
+def test_project_test_suite_conventions_count_as_tests(tmp_path):
+    """Assertions about test paths must follow the project's own harness.
+
+    rsync runs testsuite/*.test; a session that adapted the fix's Python tests
+    into that convention had its test-port commit rejected as non-test code.
+    """
+    from auto_bug_fix.run_bug_fix import _is_test_only_path
+
+    assert _is_test_only_path("testsuite/daemon-exec-metachar-refused.test")
+    assert _is_test_only_path("ext/dom/tests/gh22077.phpt")
+    assert _is_test_only_path("testsuite/foo_test.py")
+    assert not _is_test_only_path("loadparm.c")
+
+
+def test_deterministic_pre_red_ports_identical_tests_without_a_session(tmp_path):
+    """A port that needs no planning skips the LLM pre-RED session.
+
+    Target files are byte-identical to the fix's base and the fix adds a test;
+    checking that test out from the fix is the exact port, and Phase 1 still
+    validates RED.
+    """
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "base.c").write_text("int x = 1;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    # One fix commit: changes the production file and adds the regression test.
+    (repo / "base.c").write_text("int x = 2;\n")
+    (repo / "base_test.c").write_text("int t = 0;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    config = _config(rp, fix)
+    state = _state()
+    state.seed = ["base.c", "base_test.c"]
+
+    out = tmp_path / "out"
+    out.mkdir()
+    result_path = str(out / FUSED_PRE_RED_RESULT_FILE)
+    report_path = str(out / "report.md")
+    assessment = _deterministic_pre_red(
+        config, state, None, _sha(rp), result_path, report_path
+    )
+
+    assert assessment is not None
+    assert assessment["tests_ported"] == ["base_test.c"]
+    assert (Path(rp) / "base_test.c").exists()
+    assert (Path(rp) / "base.c").read_text() == "int x = 1;\n"
+    assert json.loads(Path(result_path).read_text())["recommendation"] == "PROCEED"
+    assert state.ported_test_files == ["base_test.c"]
+
+
+def test_deterministic_pre_red_declines_when_production_diverges(tmp_path):
+    from auto_bug_fix.run_bug_fix import _deterministic_pre_red
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "base.c").write_text("int x = 1;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    (repo / "base.c").write_text("int x = 2;\n")
+    _git(rp, "commit", "-am", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    # Target diverges on the production file: the fix's hunk needs adaptation.
+    (Path(rp) / "base.c").write_text("int x = 99;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "target change")
+    config = _config(rp, fix)
+    state = _state()
+    state.seed = ["base.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assessment = _deterministic_pre_red(
+        config, state, None, _sha(rp), str(out / "r.json"), str(out / "r.md")
+    )
+    assert assessment is None
+
+
+def test_deterministic_pre_red_ports_a_patchable_test_over_diverged_code(tmp_path):
+    """A test patch that applies cleanly is ported even when production diverged.
+
+    Adapting production files is resolution's job; the pre-RED session exists to
+    port the tests so the RED check is meaningful.
+    """
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "base.c").write_text("int x = 1;\n")
+    (repo / "base_test.c").write_text("int t = 0;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    (repo / "base.c").write_text("int x = 2;\n")
+    (repo / "base_test.c").write_text("int t = 1;\n")
+    _git(rp, "commit", "-am", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    (repo / "base.c").write_text("int x = 99;\n")  # diverged production file
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "target change")
+    config = _config(rp, fix)
+    state = _state()
+    state.seed = ["base.c", "base_test.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assessment = _deterministic_pre_red(
+        config,
+        state,
+        None,
+        _sha(rp),
+        str(out / FUSED_PRE_RED_RESULT_FILE),
+        str(out / "r.md"),
+    )
+    assert assessment is not None
+    assert assessment["tests_ported"] == ["base_test.c"]
+    assert (Path(rp) / "base_test.c").read_text() == "int t = 1;\n"
+    assert (Path(rp) / "base.c").read_text() == "int x = 99;\n"
+
+
+def test_fused_result_reader_salvages_trailing_prose(tmp_path):
+    """A valid object followed by prose is still the session's result."""
+    from auto_bug_fix.run_bug_fix import _read_fused_result
+
+    p = tmp_path / "r.json"
+    p.write_text('{"triage": {"estimated_difficulty": "EASY"}}\n\nDone: see report.\n')
+    assert _read_fused_result(str(p)) == {"triage": {"estimated_difficulty": "EASY"}}
+
+
+def test_standalone_test_programs_are_tests() -> None:
+    """rsync's t_*.c are test programs (CHECK_PROGS), not production code."""
+    from auto_bug_fix.run_bug_fix import _is_test_only_path
+
+    assert _is_test_only_path("t_stub.c")
+    assert _is_test_only_path("t_acl.c")
+    assert not _is_test_only_path("timer.c")
+
+
+def test_strip_session_scratch_drops_the_in_repo_build_tree(tmp_path):
+    """Build output under config.build_dir never reaches the candidate patch.
+
+    glibc's build/Makefile and build/Versions.* do not match the generic
+    scratch names, and one session committed 16,497 of them.
+    """
+    from auto_bug_fix.run_bug_fix import _strip_session_scratch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "src.c").write_text("one\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    (repo / "build").mkdir()
+    (repo / "build" / "Makefile").write_text("generated\n")
+    (repo / "src.c").write_text("two\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "session")
+
+    dropped = _strip_session_scratch(rp, base, keep=set(), build_dir="build")
+
+    assert dropped == ["build/Makefile"]
+    files = subprocess.run(
+        ["git", "diff", "--name-only", base, "HEAD"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert files == ["src.c"]
+    assert not (repo / "build" / "Makefile").exists()
+
+
+def test_strip_session_scratch_drops_a_conventional_build_tree(tmp_path):
+    """A session's `git add -A` must not commit build/ output into the port."""
+    from auto_bug_fix.run_bug_fix import _strip_session_scratch
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "src.c").write_text("one\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    (repo / "build").mkdir()
+    (repo / "build" / "Makefile").write_text("generated\n")
+    (repo / "src.c").write_text("two\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "session")
+
+    dropped = _strip_session_scratch(rp, base)
+    assert dropped == ["build/Makefile"]
+    files = subprocess.run(
+        ["git", "diff", "--name-only", base, "HEAD"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert files == ["src.c"]

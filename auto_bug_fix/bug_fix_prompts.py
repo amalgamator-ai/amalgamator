@@ -1093,8 +1093,8 @@ RED check that follows is meaningful, then STOP. The upstream fix is {fix_commit
 {fix_diff}
 </fix_diff>
 
-Files the fix touches:
-{seed_files}
+Files the fix touches: {seed_count}
+{seed_note}
 
 ## Deterministic patch facts
 
@@ -1115,9 +1115,11 @@ Use these facts instead of searching the tree:
 
 ## Result file
 
-Write {result_path} with exactly this JSON structure (no prose around it). An empty
-list or an honest `unknown` is better than an invented value. Include `build` only
-if you ran the build; omit it otherwise.
+Write {result_path} with exactly this JSON structure (no prose around it). Use
+this exact absolute path (create its parent directory); do not rebuild it from
+the target branch name, which may contain `/` characters. An empty list or an
+honest `unknown` is better than an invented value. Include `build` only if you
+ran the build; omit it otherwise.
 
 <result_json>
 {schema}
@@ -1167,8 +1169,9 @@ if you ran the build; omit it otherwise.
 
 5. RED VALIDITY. {build_instruction}
 
-6. RECORD. Write {result_path} first, then {report_path} with at most 5 bullets per
-   task and at most ~2 KB. Do not run commands just to document them. Stop by ~40
+6. RECORD. Write {result_path} first, then {report_path} (both at the exact paths
+   given above; do not rebuild them from the target branch name) with at most 5
+   bullets per task and at most ~2 KB. Do not run commands just to document them. Stop by ~40
    tool calls; combine related checks into one command and issue independent tool
    calls in the same turn. Then stop.
 """
@@ -1196,7 +1199,19 @@ if you ran the build; omit it otherwise.
             base_head=self.base_head,
             build_command=self.build_command,
             test_command=self.test_command,
-            seed_files="\n".join(f"  - {f}" for f in self.seed_files),
+            seed_count=len(self.seed_files),
+            seed_note=(
+                "\n".join(f"  - {f}" for f in self.seed_files)
+                if len(self.seed_files) <= 25
+                else (
+                    (
+                        f"  (exact list: `git diff --name-only {self.fix_commit}^1 "
+                        f"{self.fix_commit}`; the stat above names a capped prefix)"
+                    )
+                    if self.seed_files
+                    else "  (none reported)"
+                )
+            ),
             result_path=self.result_path,
             report_path=self.report_path,
             schema=self._schema,
@@ -1229,6 +1244,9 @@ class FusedResolutionPrompt:
     report_path: str
     followup_fixes: str = ""
     external_context_section: str = ""
+    # Task E duplicates the separate triage-blind review (Phase 3a.2); keep it
+    # only when that review is disabled.
+    self_review: bool = True
 
     prompt_template: ClassVar[str] = """\
 {context}
@@ -1274,16 +1292,13 @@ D. CHECKS and REGENERATION. Run the project checks and fix what they flag:
 {regeneration_commands}
    Keep generated output only if the build still passes.
 
-E. REVIEW. Compare `git diff {baseline_ref} HEAD` with the fix. For every symbol the
-   fix adds or changes, confirm it exists on the target or was deliberately adapted.
-   Then re-read the diff without the triage for an independent pass: missing files,
-   unrelated changes, weakened tests, untargeted deviations. Fix what you find.
-
+{review_task}
 F. COMMIT and RECORD. Confirm no conflict markers remain (`git grep -n '<<<<<<<'`).
    Stage only source changes and commit once with a descriptive message; no
    build scratch, caches, or test-run output (logs, `.diffs`, regression or
-   coverage files). Write {report_path} (outside the repository) with one section
-   per task and the final build/test/check results. Then stop; no further
+   coverage files). Write {report_path} (outside the repository; use this exact
+   absolute path, do not rebuild it from the target branch name) with one
+   section per task and the final build/test/check results. Then stop; no further
    verification passes after the report.
 
 ## Rules
@@ -1325,4 +1340,12 @@ F. COMMIT and RECORD. Confirm no conflict markers remain (`git grep -n '<<<<<<<'
             report_path=self.report_path,
             followup_section=followup_section,
             external_context_section=self.external_context_section,
+            review_task=(
+                f"E. REVIEW. Compare `git diff {self.baseline_ref} HEAD` with the "
+                "fix. For every\n"
+                "   symbol the fix adds or changes, confirm it exists on the target\n"
+                "   or was deliberately adapted, and fix what is missing."
+                if self.self_review
+                else ""
+            ),
         )
