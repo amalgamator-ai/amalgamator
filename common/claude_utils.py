@@ -131,6 +131,19 @@ class ClaudeConfig:
     wrapup_message: str = ""
     # Wrap up when the repository tree has been unchanged for this many turns.
     idle_turns: int | None = None
+    # Hard wall-clock ceiling for one LiteLLM agent session (seconds). None
+    # keeps the runner unbounded; a bounded session gets a wrap-up request and
+    # then a small grace window before the loop stops.
+    max_wall_seconds: int | None = None
+    # Wall-time mode: offer patch/edit, batch and compact-check tools, ask for
+    # tool-only turns and collapse repeated identical tool results. Off keeps
+    # the request byte-identical to the control behaviour.
+    wall_optimizations: bool = False
+    # Cache a successful run of the case's test command while the tracked tree
+    # is unchanged, so a verification loop stops paying for identical runs.
+    # Only commands containing one of *test_cache_commands* are eligible.
+    cache_test_results: bool = False
+    test_cache_commands: list[str] | None = None
 
     def __post_init__(self):
         if self.profile:

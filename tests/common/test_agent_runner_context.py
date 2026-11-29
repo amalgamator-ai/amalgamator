@@ -47,14 +47,28 @@ def test_elides_stale_output_and_keeps_recent_tail_verbatim():
     # The recent tail is untouched.
     assert elided_msgs[-1] == messages[-1]
     assert elided_msgs[-2] == messages[-2]
-    # Old tool output becomes a marker, the call/result pairing survives.
+    # Old tool output becomes a marker, the call/result pairing survives, and
+    # the stale call arguments collapse while ids and names are kept.
     old_tool = elided_msgs[3]
     assert old_tool["role"] == "tool"
     assert old_tool["tool_call_id"] == "call_0"
     assert old_tool["content"].startswith("[earlier tool output elided:")
+    assert "call: x" in old_tool["content"]
     old_assistant = elided_msgs[2]
-    assert old_assistant["tool_calls"] == messages[2]["tool_calls"]
+    assert old_assistant["tool_calls"][0]["id"] == "call_0"
+    assert old_assistant["tool_calls"][0]["function"]["name"] == "bash"
+    assert old_assistant["tool_calls"][0]["function"]["arguments"] == '{"elided": true}'
     assert old_assistant["content"] == "step 0"
+
+
+def test_tool_call_argument_elision_is_idempotent():
+    messages = _conversation()
+
+    once, _ = _elide_stale_history("test-model", messages, keep_recent_tokens=2500)
+    twice, count = _elide_stale_history("test-model", once, keep_recent_tokens=2500)
+
+    assert count == 0
+    assert twice == once
 
 
 def test_nothing_elided_below_keep_budget():

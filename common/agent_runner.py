@@ -28,11 +28,15 @@ any model's context limit (100K, 262K, etc.):
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import os
 import re
+import signal
 import subprocess
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -69,7 +73,9 @@ def _iteration_limit() -> int:
 
 
 MAX_AGENT_ITERATIONS = _iteration_limit()
-
+# After a wall-budget wrap-up request, allow this many further iterations for
+# the model to commit, write its report and stop before the loop ends.
+WALL_WRAPUP_GRACE_ITERS = 25
 # An assistant turn with neither text nor tool calls is a failed turn, not a
 # decision to stop: the model can return one spuriously mid-session. Retry it
 # a couple of times before concluding that the session really is over.
@@ -196,18 +202,193 @@ ALL_TOOL_SCHEMAS: list[ToolSchema] = [
 ]
 
 
-def _filter_tools(allowed_tools: list[str] | None) -> list[ToolSchema]:
+WALL_TOOL_SCHEMAS: list[ToolSchema] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": (
+                "Apply a unified diff (git diff format) to the working tree. "
+                "Use this instead of rewriting whole files: it costs far fewer "
+                "output tokens and leaves unrelated lines untouched."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patch": {
+                        "type": "string",
+                        "description": (
+                            "Unified diff text with ---/+++/@@ hunks. Paths are "
+                            "relative to the repository root."
+                        ),
+                    },
+                },
+                "required": ["patch"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": (
+                "Replace one exact occurrence of old_string with new_string in "
+                "a file. Cheaper than write_file for small edits; old_string "
+                "must appear exactly once."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path."},
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact text to replace (one occurrence).",
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                },
+                "required": ["path", "old_string", "new_string"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "batch",
+            "description": (
+                "Run several tool calls in one request. Use it for independent "
+                "reads, edits or commands so the session needs fewer turns."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "description": (
+                            'Actions to run in order, each {"tool": "<name>", '
+                            '"args": {...}}.'
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": {"type": "string"},
+                                "args": {"type": "object"},
+                            },
+                            "required": ["tool", "args"],
+                        },
+                    },
+                },
+                "required": ["actions"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_checks",
+            "description": (
+                "Run build/test commands and get a compact summary: exit code, "
+                "error/failure lines, the log tail and the full log path. "
+                "Prefer this over bash for builds and test suites; the full log "
+                "stays out of the conversation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Shell commands to run in order.",
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional label for the log file.",
+                    },
+                },
+                "required": ["commands"],
+            },
+        },
+    },
+]
+
+
+WALL_BASH_SCHEMA: ToolSchema = {
+    "type": "function",
+    "function": {
+        "name": "bash",
+        "description": (
+            "Run one or more shell commands in order and return their combined "
+            "stdout + stderr. Pass `commands` to run several independent "
+            "commands in a single turn instead of one call per command."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The shell command to execute.",
+                },
+                "commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Several shell commands, run in order.",
+                },
+            },
+        },
+    },
+}
+
+
+WALL_TOOL_NAMES = {s["function"]["name"] for s in WALL_TOOL_SCHEMAS}
+_ALL_WALL_AWARE_NAMES = {
+    s["function"]["name"] for s in ALL_TOOL_SCHEMAS
+} | WALL_TOOL_NAMES
+
+# A 20-action batch must not flood the context in one turn.
+_BATCH_RESULT_CHARS = 2_000
+_BATCH_MAX_ACTIONS = 20
+
+
+WALL_SYSTEM_SUFFIX = """
+
+## Edit and check protocol
+- For every file edit use edit_file (one exact replacement) or apply_patch
+  (several hunks). Do not create or modify source files with shell redirects,
+  `sed -i`, or inline python. write_file is for new files only. Bulk ports that
+  copy bytes from another commit may still use `git checkout <ref> -- <path>`.
+- Run every build and test command with run_checks: it returns the exit code,
+  the error lines and a log path. Do not wrap the same command in bash, do not
+  paste logs, and do not re-read a log its summary already covered.
+- Never re-read an unchanged file or repeat a check that already passed.
+- Stop as soon as the task's required result/report file and commit exist.
+"""
+
+
+def _filter_tools(
+    allowed_tools: list[str] | None, wall_optimizations: bool = False
+) -> list[ToolSchema]:
     """Return tool schemas filtered by the config's allowed_tools list.
 
     Maps Claude SDK names (Read, Write, Bash) to LiteLLM names
     (read_file, write_file, bash).  Returns all tools if the allowlist
-    is empty or None.
+    is empty or None.  With *wall_optimizations* the wall-time tools are
+    added on top of the allowlist: they are session-internal equivalents
+    of the same file and shell access.
     """
     if not allowed_tools:
-        return ALL_TOOL_SCHEMAS
-    allowed = {_CLAUDE_TO_LITELLM_TOOL.get(t, t) for t in allowed_tools}
-    filtered = [s for s in ALL_TOOL_SCHEMAS if s["function"]["name"] in allowed]
-    return filtered or ALL_TOOL_SCHEMAS
+        filtered = list(ALL_TOOL_SCHEMAS)
+    else:
+        allowed = {_CLAUDE_TO_LITELLM_TOOL.get(t, t) for t in allowed_tools}
+        filtered = [
+            s for s in ALL_TOOL_SCHEMAS if s["function"]["name"] in allowed
+        ] or list(ALL_TOOL_SCHEMAS)
+    if wall_optimizations:
+        filtered = [
+            WALL_BASH_SCHEMA if s["function"]["name"] == "bash" else s for s in filtered
+        ] + list(WALL_TOOL_SCHEMAS)
+    return filtered
 
 
 # ── XML tool-call fallback (explicit opt-in) ────────────────────────────────
@@ -430,46 +611,130 @@ def _effective_elision(
     return trigger, keep
 
 
+_ELIDED_TOOL_ARGS = '{"elided": true}'
+_ELIDED_CALL_PREVIEW_CHARS = 120
+_ELIDED_MARKERS = (
+    "[earlier tool output elided:",
+    "[earlier tool results elided:",
+)
+
+
+def _short_tool_call(arguments: str) -> str:
+    """One-line signature for a stale tool call's arguments.
+
+    The command/path survives in the paired result marker so the model still
+    knows what it did, without resending the full heredoc or script.
+    """
+    text = ""
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in ("command", "path", "content"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+    if not text:
+        text = str(arguments or "")
+    return " ".join(text.split())[:_ELIDED_CALL_PREVIEW_CHARS]
+
+
+def _already_elided(content: str) -> bool:
+    return content.startswith(_ELIDED_MARKERS) or content.endswith("[... elided]")
+
+
 def _elide_stale_history(
     model: str,
     messages: list[dict],
     keep_recent_tokens: int = PRUNE_KEEP_RECENT_TOKENS,
 ) -> tuple[list[dict], int]:
-    """Replace stale tool output and old reasoning with short markers.
+    """Replace stale tool output, reasoning and call arguments with markers.
 
     Preserves the head (system + original task) and the most recent
-    *keep_recent_tokens*. Messages are shortened, never dropped, so assistant
-    ``tool_calls`` stay paired with their results and the request remains
-    valid. Returns the new list and the number of messages shortened.
+    *keep_recent_tokens* verbatim. Messages are shortened, never dropped, so
+    assistant ``tool_calls`` stay paired with their results and the request
+    remains valid. Stale call *arguments* are elided too: they accumulate for
+    the whole session, so they become a small valid placeholder while ids and
+    function names are kept and a one-line signature is folded into the paired
+    result marker.
     """
     tail_start = _recent_tail_start(model, messages, keep_recent_tokens)
     if tail_start <= 2:
         return messages, 0
 
     result = list(messages)
+    signatures: dict[str, str] = {}
+    for msg in result[2:tail_start]:
+        if msg.get("role") != "assistant":
+            continue
+        for call in msg.get("tool_calls") or []:
+            function = call.get("function") or {}
+            call_id = call.get("id")
+            arguments = function.get("arguments")
+            if call_id and isinstance(arguments, str) and arguments:
+                signatures[call_id] = _short_tool_call(arguments)
+
     elided = 0
     for idx in range(2, tail_start):
         msg = result[idx]
-        content = msg.get("content")
-        if not isinstance(content, str) or not content:
-            continue
-        if content.startswith(
-            ("[earlier tool output elided:", "[earlier tool results elided:")
-        ):
-            continue
-        if content.endswith("[... elided]"):
-            continue
         role = msg.get("role")
-        if role == "tool":
-            marker = f"[earlier tool output elided: {len(content)} chars]"
-        elif role == "user" and content.lstrip().startswith("<tool_results>"):
-            marker = f"[earlier tool results elided: {len(content)} chars]"
-        elif role == "assistant" and len(content) > _ELIDED_ASSISTANT_CHARS:
-            marker = content[:_ELIDED_ASSISTANT_CHARS] + "\n[... elided]"
-        else:
-            continue
-        result[idx] = {**msg, "content": marker}
-        elided += 1
+        changed = False
+
+        if role == "assistant" and msg.get("tool_calls"):
+            calls = []
+            for call in msg["tool_calls"]:
+                function = call.get("function") or {}
+                arguments = function.get("arguments")
+                if (
+                    isinstance(arguments, str)
+                    and arguments
+                    and arguments != _ELIDED_TOOL_ARGS
+                ):
+                    calls.append(
+                        {
+                            **call,
+                            "function": {**function, "arguments": _ELIDED_TOOL_ARGS},
+                        }
+                    )
+                    changed = True
+                else:
+                    calls.append(call)
+            if changed:
+                msg = {**msg, "tool_calls": calls}
+
+        content = msg.get("content")
+        if isinstance(content, str) and content and not _already_elided(content):
+            if role == "tool":
+                call_id = msg.get("tool_call_id")
+                signature = (
+                    signatures.get(call_id) if isinstance(call_id, str) else None
+                )
+                suffix = f"; call: {signature}" if signature else ""
+                msg = {
+                    **msg,
+                    "content": (
+                        f"[earlier tool output elided: {len(content)} chars{suffix}]"
+                    ),
+                }
+                changed = True
+            elif role == "user" and content.lstrip().startswith("<tool_results>"):
+                msg = {
+                    **msg,
+                    "content": f"[earlier tool results elided: {len(content)} chars]",
+                }
+                changed = True
+            elif role == "assistant" and len(content) > _ELIDED_ASSISTANT_CHARS:
+                msg = {
+                    **msg,
+                    "content": content[:_ELIDED_ASSISTANT_CHARS] + "\n[... elided]",
+                }
+                changed = True
+
+        if changed:
+            result[idx] = msg
+            elided += 1
     return (result, elided) if elided else (messages, 0)
 
 
@@ -700,6 +965,7 @@ def _execute_tool(
     bash_timeout: int = DEFAULT_BASH_TIMEOUT,
     read_cap: int = 50_000,
     bash_cap: int = 30_000,
+    wall_optimizations: bool = False,
 ) -> str:
     """Execute a single tool call and return the result as a string."""
     arguments = _normalize_args(name, arguments)
@@ -709,8 +975,41 @@ def _execute_tool(
         elif name == "write_file":
             return _tool_write_file(arguments["path"], arguments["content"], cwd)
         elif name == "bash":
+            commands = arguments.get("commands")
+            if isinstance(commands, list) and commands:
+                return _tool_bash_many(
+                    [str(c) for c in commands],
+                    cwd,
+                    timeout=bash_timeout,
+                    max_chars=bash_cap,
+                )
             return _tool_bash(
                 arguments["command"], cwd, timeout=bash_timeout, max_chars=bash_cap
+            )
+        elif name == "apply_patch" and wall_optimizations:
+            return _tool_apply_patch(arguments["patch"], cwd)
+        elif name == "edit_file" and wall_optimizations:
+            return _tool_edit_file(
+                arguments["path"],
+                arguments["old_string"],
+                arguments["new_string"],
+                cwd,
+            )
+        elif name == "batch" and wall_optimizations:
+            return _tool_batch(
+                arguments["actions"],
+                cwd,
+                bash_timeout=bash_timeout,
+                read_cap=read_cap,
+                bash_cap=bash_cap,
+            )
+        elif name == "run_checks" and wall_optimizations:
+            return _tool_run_checks(
+                arguments["commands"],
+                cwd,
+                label=str(arguments.get("label", "") or ""),
+                timeout=bash_timeout,
+                max_chars=bash_cap,
             )
         else:
             return f"Error: unknown tool '{name}'"
@@ -723,6 +1022,10 @@ def _expected_args(name: str) -> str:
         "read_file": "path",
         "write_file": "path, content",
         "bash": "command",
+        "apply_patch": "patch",
+        "edit_file": "path, old_string, new_string",
+        "batch": "actions",
+        "run_checks": "commands",
     }
     return specs.get(name, "unknown")
 
@@ -754,35 +1057,341 @@ def _tool_write_file(path: str, content: str, cwd: str) -> str:
 def _tool_bash(
     command: str, cwd: str, timeout: int = DEFAULT_BASH_TIMEOUT, max_chars: int = 30_000
 ) -> str:
+    # Run in its own session so a timeout can kill the whole process group.
+    # A command that leaves a server running in the background (e.g.
+    # ``./server & sleep 2; ./client ping``) would otherwise keep the
+    # inherited stdout/stderr pipes open: subprocess.run() would kill only the
+    # shell and then block forever reading them.
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             cwd=cwd,
-            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=True,
         )
-        output = ""
-        if result.stdout:
-            output += result.stdout
-        if result.stderr:
-            output += "\nSTDERR:\n" + result.stderr
-        if result.returncode != 0:
-            output += f"\n[exit code: {result.returncode}]"
-        if len(output) > max_chars:
-            head_size = min(2000, max_chars // 4)
-            tail_size = max_chars - head_size - 80
-            output = (
-                output[:head_size]
-                + f"\n\n[... {len(output) - head_size - tail_size} chars omitted ...]\n\n"
-                + output[-tail_size:]
-            )
-        return output or "(no output)"
+    except Exception as e:
+        return f"Error running command: {e}"
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # A descendant that escaped the process group still holds a pipe.
+            for stream in (proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    if stream is not None:
+                        stream.close()
         return f"Error: command timed out after {timeout}s"
     except Exception as e:
         return f"Error running command: {e}"
+    output = ""
+    if stdout:
+        output += stdout
+    if stderr:
+        output += "\nSTDERR:\n" + stderr
+    if proc.returncode != 0:
+        output += f"\n[exit code: {proc.returncode}]"
+    if len(output) > max_chars:
+        head_size = min(2000, max_chars // 4)
+        tail_size = max_chars - head_size - 80
+        output = (
+            output[:head_size]
+            + f"\n\n[... {len(output) - head_size - tail_size} chars omitted ...]\n\n"
+            + output[-tail_size:]
+        )
+    return output or "(no output)"
+
+
+def _tool_bash_many(
+    commands: list[str],
+    cwd: str,
+    timeout: int = DEFAULT_BASH_TIMEOUT,
+    max_chars: int = 30_000,
+) -> str:
+    """Run several commands in order, each labelled with its own output."""
+    blocks: list[str] = []
+    for i, command in enumerate(commands[:10], 1):
+        output = _tool_bash(command, cwd, timeout=timeout, max_chars=max_chars // 2)
+        blocks.append(f"[{i}] {command}\n{output}")
+    text = "\n\n".join(blocks)
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n[... {len(text) - max_chars} chars truncated]"
+    return text
+
+
+# ── Wall-time tools ─────────────────────────────────────────────────────────
+
+
+def _tool_apply_patch(patch: str, cwd: str) -> str:
+    """Apply a unified diff with ``git apply``, falling back to ``patch``."""
+    if not patch.strip():
+        return "Error: empty patch"
+    # ``--3way`` is deliberately absent: on conflict it writes conflict markers
+    # into the tree and still fails, which would corrupt the worktree between
+    # the ladder's attempts. ``patch`` is absent too (it can leave .rej/.orig
+    # files and partially applied hunks). A failed apply must be a no-op.
+    attempts = (
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        ["git", "apply", "-p0", "--whitespace=nowarn", "-"],
+    )
+    errors: list[str] = []
+    for cmd in attempts:
+        try:
+            result = subprocess.run(
+                cmd,
+                input=patch,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            errors.append(f"{cmd[0]}: {e}")
+            continue
+        if result.returncode == 0:
+            detail = (result.stdout or "").strip()
+            return "Patch applied." + (f"\n{detail}" if detail else "")
+        errors.append(f"{' '.join(cmd[:2])}: {(result.stderr or '').strip()}")
+    return (
+        "Error: patch did not apply. Fix the paths/hunks and retry, or use "
+        "edit_file/write_file.\n" + "\n".join(errors[-2:])
+    )
+
+
+def _tool_edit_file(path: str, old_string: str, new_string: str, cwd: str) -> str:
+    """Replace one exact occurrence of *old_string* in *path*."""
+    resolved = Path(path) if Path(path).is_absolute() else Path(cwd) / path
+    try:
+        content = resolved.read_text(errors="replace")
+    except Exception as e:
+        return f"Error reading {resolved}: {e}"
+    if not old_string:
+        return "Error: old_string is empty; use write_file for a full rewrite"
+    count = content.count(old_string)
+    if count == 0:
+        return (
+            f"Error: old_string not found in {resolved}. Re-read the file and "
+            "copy the exact text (including indentation)."
+        )
+    if count > 1:
+        return (
+            f"Error: old_string appears {count} times in {resolved}; include "
+            "more surrounding lines so it is unique, or use apply_patch."
+        )
+    try:
+        resolved.write_text(content.replace(old_string, new_string, 1))
+    except Exception as e:
+        return f"Error writing {resolved}: {e}"
+    return f"Edited {resolved}: replaced 1 occurrence ({len(new_string)} chars)"
+
+
+def _tool_batch(
+    actions: object,
+    cwd: str,
+    bash_timeout: int = DEFAULT_BASH_TIMEOUT,
+    read_cap: int = 50_000,
+    bash_cap: int = 30_000,
+) -> str:
+    """Execute several tool calls in one turn, returning labelled results."""
+    if isinstance(actions, str):
+        try:
+            actions = json.loads(actions)
+        except ValueError:
+            return "Error: actions must be a JSON array of {tool, args}"
+    if not isinstance(actions, list) or not actions:
+        return "Error: actions must be a non-empty array of {tool, args}"
+    if len(actions) > _BATCH_MAX_ACTIONS:
+        return f"Error: at most {_BATCH_MAX_ACTIONS} actions per batch"
+    results: list[str] = []
+    for i, action in enumerate(actions, 1):
+        if not isinstance(action, dict):
+            results.append(f"[{i}] Error: action must be an object")
+            continue
+        name = action.get("tool") or action.get("name") or ""
+        args = action.get("args") or action.get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = None
+        if not isinstance(args, dict):
+            results.append(f"[{i}] {name}: Error: args must be an object")
+            continue
+        if name == "batch" or name not in _ALL_WALL_AWARE_NAMES:
+            results.append(f"[{i}] {name}: Error: unknown tool '{name}'")
+            continue
+        out = _execute_tool(
+            name,
+            args,
+            cwd,
+            bash_timeout=bash_timeout,
+            read_cap=read_cap,
+            bash_cap=bash_cap,
+            wall_optimizations=True,
+        )
+        if len(out) > _BATCH_RESULT_CHARS:
+            out = (
+                out[:_BATCH_RESULT_CHARS]
+                + f"\n[... {len(out) - _BATCH_RESULT_CHARS} chars truncated]"
+            )
+        results.append(f"[{i}] {name}:\n{out}")
+    return "\n\n".join(results)
+
+
+_CHECK_ERROR_RE = re.compile(
+    r"(error|fatal|failed|failure|fail|panic|traceback|assert|undefined reference"
+    r"|cannot find|No such file)",
+    re.IGNORECASE,
+)
+
+
+def _tool_run_checks(
+    commands: object,
+    cwd: str,
+    label: str = "",
+    timeout: int = DEFAULT_BASH_TIMEOUT,
+    max_chars: int = 30_000,
+) -> str:
+    """Run build/test commands; return compact summaries and log paths."""
+    if isinstance(commands, str):
+        commands = [commands]
+    if not isinstance(commands, list) or not commands:
+        return "Error: commands must be a non-empty array of strings"
+    commands = [str(c) for c in commands][:10]
+    log_dir = Path(tempfile.mkdtemp(prefix="amalgamator-checks-"))
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", label.strip())[:60] or "checks"
+    report: list[str] = []
+    for i, command in enumerate(commands, 1):
+        log_path = log_dir / f"{i:02d}-{slug}.log"
+        started = time.time()
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            output = (result.stdout or "") + (
+                "\n" + result.stderr if result.stderr else ""
+            )
+            code: int | str = result.returncode
+        except subprocess.TimeoutExpired as e:
+            output = (e.stdout or "") if isinstance(e.stdout, str) else ""
+            output += f"\n[timed out after {timeout}s]"
+            code = "timeout"
+        except Exception as e:  # pragma: no cover - defensive
+            output = f"[failed to run: {e}]"
+            code = "error"
+        elapsed = time.time() - started
+        with contextlib.suppress(Exception):
+            log_path.write_text(output)
+        lines = output.splitlines()
+        if code == 0:
+            summary = [f"[{i}] {command}\n  exit 0 in {elapsed:.1f}s"]
+        else:
+            hits = [line.strip() for line in lines if _CHECK_ERROR_RE.search(line)][:25]
+            summary = [
+                f"[{i}] {command}\n  exit {code} in {elapsed:.1f}s",
+                "  errors:",
+                *(f"    {line}" for line in hits or ["(no matching error lines)"]),
+                "  tail:",
+                *(f"    {line}" for line in lines[-40:]),
+            ]
+        summary.append(f"  full log: {log_path}")
+        report.append("\n".join(summary))
+    text = "\n\n".join(report)
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n[... {len(text) - max_chars} chars truncated]"
+    return text
+
+
+def _tracked_fingerprint(cwd: str | None) -> str | None:
+    """Fingerprint of the tracked tree (staged, unstaged and untracked-ignored).
+
+    Build artifacts are untracked, so they do not invalidate a test result:
+    what matters is whether the sources the test exercises changed.
+    """
+    if not cwd:
+        return None
+    try:
+        status = subprocess.run(
+            [
+                "git",
+                "-c",
+                "safe.directory=*",
+                "-C",
+                cwd,
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        diff = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", cwd, "diff", "--binary"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception:
+        return None
+    if status.returncode != 0 or diff.returncode != 0:
+        return None
+    digest = hashlib.sha256()
+    digest.update(status.stdout.encode("utf-8", "replace"))
+    digest.update(b"\0")
+    digest.update(diff.stdout.encode("utf-8", "replace"))
+    return digest.hexdigest()
+
+
+def _cacheable_test_command(command: str, commands: list[str] | None) -> bool:
+    """Whether *command* runs one of the configured test commands.
+
+    A configured command can set up its environment on earlier lines; the last
+    non-empty line is the invocation itself, which is what the agent repeats
+    (possibly chained with ``;`` or ``cd``). Matching that line keeps unrelated
+    shell commands out of the cache.
+    """
+    if not commands:
+        return False
+    text = " ".join(command.split())
+    for candidate in commands:
+        lines = [line.strip() for line in candidate.splitlines() if line.strip()]
+        if not lines:
+            continue
+        invocation = " ".join(lines[-1].split())
+        if len(invocation) >= 8 and invocation in text:
+            return True
+    return False
+
+
+def _dedup_tool_result(cache: dict[str, str], sig: str, raw: str) -> str:
+    """Collapse a repeated identical tool result to a short marker.
+
+    Long sessions re-run the same build or grep many times; when the output
+    is byte-identical the model only needs to know that nothing changed.
+    """
+    if len(raw) > 400 and cache.get(sig) == raw:
+        return (
+            f"[unchanged since your previous identical call: {len(raw)} chars]\n"
+            + raw[:200]
+            + "\n[...]"
+        )
+    cache[sig] = raw
+    return raw
 
 
 # ── Step timing record ───────────────────────────────────────────────────────
@@ -936,6 +1545,10 @@ class LiteLLMAgentRunner(AgentRunner):
                 wrapup_at=getattr(config, "wrapup_at", None),
                 wrapup_message=getattr(config, "wrapup_message", ""),
                 idle_turns=getattr(config, "idle_turns", None),
+                max_wall_seconds=getattr(config, "max_wall_seconds", None),
+                wall_optimizations=getattr(config, "wall_optimizations", False),
+                cache_test_results=getattr(config, "cache_test_results", False),
+                test_cache_commands=getattr(config, "test_cache_commands", None),
             )
             timing.name = step.name
 
@@ -981,6 +1594,10 @@ class LiteLLMAgentRunner(AgentRunner):
         wrapup_at: int | None = None,
         wrapup_message: str = "",
         idle_turns: int | None = None,
+        max_wall_seconds: int | None = None,
+        wall_optimizations: bool = False,
+        cache_test_results: bool = False,
+        test_cache_commands: list[str] | None = None,
     ) -> StepTiming:
         """Core tool-use loop: prompt -> tool calls -> execute -> repeat.
 
@@ -1043,9 +1660,14 @@ class LiteLLMAgentRunner(AgentRunner):
             model, profile=profile, default_max_tokens=16384
         )
 
-        tools = _filter_tools(allowed_tools)
+        tools = _filter_tools(allowed_tools, wall_optimizations)
         allowed_names = {t["function"]["name"] for t in tools}
         effective_timeout = bash_timeout or DEFAULT_BASH_TIMEOUT
+
+        if wall_optimizations:
+            system_prompt = (system_prompt.rstrip() + WALL_SYSTEM_SUFFIX) or (
+                WALL_SYSTEM_SUFFIX.strip()
+            )
 
         messages: list[dict] = [
             {"role": "system", "content": system_prompt},
@@ -1059,6 +1681,37 @@ class LiteLLMAgentRunner(AgentRunner):
         repeat_count = 0
         recent_xml_sigs: list[str] = []
         compaction_count = 0
+        result_cache: dict[str, str] = {}
+        test_cache: dict[str, tuple[str, str]] = {}
+        session_started = time.monotonic()
+
+        def cached_test(command: object) -> str | None:
+            """A previous passing result for this test command, same tree."""
+            if not cache_test_results or not isinstance(command, str):
+                return None
+            if not _cacheable_test_command(command, test_cache_commands):
+                return None
+            fingerprint = _tracked_fingerprint(cwd)
+            if fingerprint is None:
+                return None
+            hit = test_cache.get(" ".join(command.split()))
+            if hit and hit[0] == fingerprint:
+                return hit[1]
+            return None
+
+        def remember_test(command: object, result: str) -> None:
+            if not cache_test_results or not isinstance(command, str):
+                return
+            if not _cacheable_test_command(command, test_cache_commands):
+                return
+            if "[exit code:" in result:
+                return
+            fingerprint = _tracked_fingerprint(cwd)
+            if fingerprint is not None:
+                test_cache[" ".join(command.split())] = (fingerprint, result)
+
+        wall_wrapup_sent = False
+        wall_grace_iters = 0
 
         iteration_limit = max_iterations or MAX_AGENT_ITERATIONS
         wrapped_up = False
@@ -1094,6 +1747,35 @@ class LiteLLMAgentRunner(AgentRunner):
 
         while iteration < iteration_limit:
             iteration += 1
+            if max_wall_seconds is not None:
+                elapsed = time.monotonic() - session_started
+                if elapsed >= max_wall_seconds:
+                    if not wall_wrapup_sent:
+                        wall_wrapup_sent = True
+                        wall_grace_iters = iteration + WALL_WRAPUP_GRACE_ITERS
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"This session has used its {int(elapsed)}s "
+                                    "wall budget. Stop exploring: make only the "
+                                    "edits you have already justified, commit, "
+                                    "write the required report, and finish."
+                                ),
+                            }
+                        )
+                        log.warning(
+                            "Agent wall budget (%ds) reached — wrap-up requested",
+                            max_wall_seconds,
+                        )
+                    elif iteration >= wall_grace_iters:
+                        timing.truncated = True
+                        log.warning(
+                            "Agent wall budget (%ds) exceeded after grace — "
+                            "stopping session",
+                            max_wall_seconds,
+                        )
+                        break
             if wrapup_at and iteration >= wrapup_at and not wrapped_up:
                 wrapped_up = True
                 messages.append(
@@ -1298,14 +1980,34 @@ class LiteLLMAgentRunner(AgentRunner):
                         f"{Fore.YELLOW}  Tool: {fn_name}"
                         f"({_summarize_args(fn_args)}){Style.RESET_ALL}"
                     )
-                    result = _execute_tool(
-                        fn_name,
-                        fn_args,
-                        cwd,
-                        bash_timeout=effective_timeout,
-                        read_cap=read_cap,
-                        bash_cap=bash_cap,
+                    cached = (
+                        cached_test(fn_args.get("command"))
+                        if fn_name == "bash"
+                        else None
                     )
+                    if cached is not None:
+                        result = (
+                            "[cached: no tracked change since this command last "
+                            f"passed]\n{cached}"
+                        )
+                    else:
+                        result = _execute_tool(
+                            fn_name,
+                            fn_args,
+                            cwd,
+                            bash_timeout=effective_timeout,
+                            read_cap=read_cap,
+                            bash_cap=bash_cap,
+                            wall_optimizations=wall_optimizations,
+                        )
+                        if wall_optimizations:
+                            result = _dedup_tool_result(
+                                result_cache,
+                                f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
+                                result,
+                            )
+                        if fn_name == "bash":
+                            remember_test(fn_args.get("command"), result)
                     print(
                         f"  Result: {result[:200]}"
                         f"{'...' if len(result) > 200 else ''}"
@@ -1365,14 +2067,32 @@ class LiteLLMAgentRunner(AgentRunner):
                 print(
                     f"{Fore.YELLOW}  Tool: {fn_name}({_summarize_args(fn_args)}){Style.RESET_ALL}"
                 )
-                result = _execute_tool(
-                    fn_name,
-                    fn_args,
-                    cwd,
-                    bash_timeout=effective_timeout,
-                    read_cap=read_cap,
-                    bash_cap=bash_cap,
+                cached = (
+                    cached_test(fn_args.get("command")) if fn_name == "bash" else None
                 )
+                if cached is not None:
+                    result = (
+                        "[cached: no tracked change since this command last "
+                        f"passed]\n{cached}"
+                    )
+                else:
+                    result = _execute_tool(
+                        fn_name,
+                        fn_args,
+                        cwd,
+                        bash_timeout=effective_timeout,
+                        read_cap=read_cap,
+                        bash_cap=bash_cap,
+                        wall_optimizations=wall_optimizations,
+                    )
+                    if wall_optimizations:
+                        result = _dedup_tool_result(
+                            result_cache,
+                            f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
+                            result,
+                        )
+                    if fn_name == "bash":
+                        remember_test(fn_args.get("command"), result)
                 print(f"  Result: {result[:200]}{'...' if len(result) > 200 else ''}")
 
                 messages.append(
