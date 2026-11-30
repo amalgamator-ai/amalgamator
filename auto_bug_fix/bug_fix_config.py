@@ -75,6 +75,11 @@ class BugFixConfig:
     evidence_checks: bool = True  # token audit + substitution mining + follow-up scan
     post_resolution_check: bool = True  # Phase 3a.1 verification agent
     blind_review: bool = True  # Phase 3a.2 triage-blind review agent
+    # Named behaviour profile resolved by the loader ("quick", "full", or ""
+    # when the config does not name one). The preset fills the mechanism and
+    # budget fields below; explicit advanced keys override individual values.
+    profile: str = ""
+    profile_version: int = 0
     # Collapse conflict resolution, build/test, regeneration, and Phase 3b into
     # one agent session. 3a.2 still runs as a separate blind review; the
     # deterministic 3a.1 post-passes are skipped. Phase 4 verification runs.

@@ -25,6 +25,7 @@ from auto_bug_fix.bug_fix_config import (
     BugFixConfig,
 )
 from auto_bug_fix.claude_utils import BugFixClaudeConfig, ClaudeConfig
+from auto_bug_fix.profiles import ProfileError, apply_profile
 from common.model_registry import ModelProfile, ModelRegistry, build_legacy_profile
 from common.model_registry import resolve_api_key as _resolve_api_key
 
@@ -435,6 +436,12 @@ def parse_bug_fix_config(
     advanced = config.get("advanced", {})
     if not isinstance(advanced, dict):
         advanced = {}
+    try:
+        profile_name, profile_version, advanced = apply_profile(advanced)
+    except ProfileError as exc:
+        raise ConfigError(str(exc)) from exc
+    if profile_name:
+        log.info("Behaviour profile: %s/%d", profile_name, profile_version)
 
     # Timeout is specified in minutes in the YAML; 0/unset/negative = no limit.
     timeout_minutes = advanced.get("timeout_minutes")
@@ -516,6 +523,8 @@ def parse_bug_fix_config(
         evidence_checks=bool(advanced.get("evidence_checks", True)),
         post_resolution_check=bool(advanced.get("post_resolution_check", True)),
         blind_review=bool(advanced.get("blind_review", True)),
+        profile=profile_name,
+        profile_version=profile_version,
         fused_resolution=bool(advanced.get("fused_resolution", False)),
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),

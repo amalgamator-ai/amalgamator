@@ -125,6 +125,24 @@ just to remove them. Pre-RED and resolution record `pre_red_carrier` /
 `resolution_carrier`, and an unparsable carrier is an advisory warning, not a
 fallback.
 
+### Behaviour profiles
+
+`advanced.profile` selects a named preset for the mechanism and budget knobs
+described in this section. Explicit `advanced` keys override individual
+values, so a preset can be tried with one change without copying the rest.
+
+| profile | behaviour |
+| --- | --- |
+| `quick` | Fused pre-RED and resolution with compact prompts, deterministic test port, tight session budgets, one resolution retry; the blind review runs only for conflict sets larger than five files. |
+| `full` | The same mechanisms (they are correctness-neutral — RED is still reproduced and verified), but every resolution is blind-reviewed, resolution gets up to three retries and the session budgets are looser. |
+
+The profile is recorded in the run configuration as `profile` /
+`profile_version` (`quick` and `full` are version 1; `quick/1` and `full/1`
+are accepted spellings). Leaving `advanced.profile` unset keeps the individual
+`advanced` defaults, which is useful for A/B runs. The numeric budgets below
+(`*_wall_minutes`, iteration and wrap-up caps) are internal safety rails: the
+profile sets them, and they only need to be named to reproduce an experiment.
+
 ### Fused prompt and resolution optimizations
 
 - `fused_compact_prompts: true` — fused prompts use the fix's `--stat` and file
