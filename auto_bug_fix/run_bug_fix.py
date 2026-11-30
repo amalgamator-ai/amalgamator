@@ -7154,6 +7154,16 @@ def _tracker_gates(tracker) -> dict[str, str]:
     return gates
 
 
+def _pipeline_outcome(exc: BaseException) -> str:
+    """Snake-case outcome for a pipeline exception.
+
+    The tracker persists this value, and the human view renders it verbatim;
+    ``type(exc).__name__.lower()`` produced ``pipelinestop`` instead of the
+    ``pipeline_stop`` spelling the summary and docs use.
+    """
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(exc).__name__).lower()
+
+
 def _write_dossier_on_failure(state: PipelineState, tracker: Tracker) -> None:
     """Persist dossier.md and dossier_human.md even when the pipeline aborts.
 
@@ -7170,6 +7180,13 @@ def _write_dossier_on_failure(state: PipelineState, tracker: Tracker) -> None:
         with open(path, "w", encoding="utf-8") as f:
             f.write(format_dossier(state.dossier))
         human = os.path.join(tracker.output_dir, DOSSIER_HUMAN_FILE)
+        # A PipelineStop can suppress the patch export; never link a file
+        # that was not written. The caller exports first, then writes here.
+        candidate_patch = (
+            PATCH_FILE
+            if os.path.exists(os.path.join(tracker.output_dir, PATCH_FILE))
+            else ""
+        )
         with open(human, "w", encoding="utf-8") as f:
             f.write(
                 format_dossier_human(
@@ -7177,7 +7194,7 @@ def _write_dossier_on_failure(state: PipelineState, tracker: Tracker) -> None:
                     outcome=getattr(tracker, "outcome", ""),
                     gates=_tracker_gates(tracker),
                     dossier_name=DOSSIER_FILE,
-                    candidate_patch="candidate.patch",
+                    candidate_patch=candidate_patch,
                 )
             )
         log.info("Failure path: dossier written to %s", path)
@@ -8550,18 +8567,18 @@ def run_pipeline(
     try:
         return _run_pipeline_phases(config, claude_config, state, tracker)
     except (PipelineStop, PipelineEscalation) as e:
-        tracker.set_outcome(type(e).__name__.lower())
-        _write_dossier_on_failure(state, tracker)
+        tracker.set_outcome(_pipeline_outcome(e))
         # A PipelineStop after Phase 0.5c's test port must not submit a
         # test-only patch as if it were the fix; every other failure path
-        # emits whatever work exists.
+        # emits whatever work exists. Export before writing the human view
+        # so its candidate.patch link reflects the file that exists.
         _emit_candidate_patch_on_failure(
             config, tracker, allow_test_only=not isinstance(e, PipelineStop)
         )
+        _write_dossier_on_failure(state, tracker)
         raise
     except Exception:
         tracker.set_outcome("error")
-        _write_dossier_on_failure(state, tracker)
         # An unexpected error can leave an agent session's edits in the
         # worktree with no commit boundary behind them (an SDK/transport
         # error after the agent wrote its fix is the common case), and the
@@ -8571,6 +8588,7 @@ def run_pipeline(
         # destroyed with the worktree.
         _commit_worktree_edits(config, "failure-path export", state)
         _emit_candidate_patch_on_failure(config, tracker)
+        _write_dossier_on_failure(state, tracker)
         raise
     finally:
         run_path = tracker.save()
@@ -9757,12 +9775,17 @@ def run_targets(
                     with open(dp, "w", encoding="utf-8") as f:
                         f.write(dossier_text)
                     dossier_path = os.path.join(sanitized, DOSSIER_FILE)
+                    candidate_patch = (
+                        PATCH_FILE
+                        if os.path.exists(os.path.join(target_run_dir, PATCH_FILE))
+                        else ""
+                    )
                     human_text = format_dossier_human(
                         dossier,
                         outcome=outcome,
                         gates=_tracker_gates(run_tracker),
                         dossier_name=DOSSIER_FILE,
-                        candidate_patch="candidate.patch",
+                        candidate_patch=candidate_patch,
                     )
                     hp = os.path.join(target_run_dir, DOSSIER_HUMAN_FILE)
                     with open(hp, "w", encoding="utf-8") as f:

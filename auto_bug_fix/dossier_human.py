@@ -15,9 +15,12 @@ from auto_bug_fix.dossier import format_dossier_human, parse_dossier_markdown
 
 def _tracker_info(path: Path) -> tuple[str, dict[str, str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("tracker JSON is not an object")
     gates: dict[str, str] = {}
     for phase in data.get("phases") or []:
-        gates.update(phase.get("gate_decisions") or {})
+        if isinstance(phase, dict):
+            gates.update(phase.get("gate_decisions") or {})
     return data.get("outcome", ""), gates
 
 
@@ -51,7 +54,14 @@ def main(argv: list[str] | None = None) -> int:
         if candidates:
             tracker = candidates[-1]
     if tracker is not None and tracker.exists():
-        outcome, gates = _tracker_info(tracker)
+        try:
+            outcome, gates = _tracker_info(tracker)
+        except (OSError, json.JSONDecodeError, ValueError) as e:
+            print(
+                f"Could not read tracker JSON at {tracker}: {e}; "
+                "outcome and gates are not recorded.",
+                file=sys.stderr,
+            )
     else:
         where = f" at {tracker}" if tracker is not None else ""
         print(

@@ -297,3 +297,149 @@ def test_cli_warns_when_no_tracker(tmp_path, capsys):
     output = tmp_path / "dossier_human.md"
     assert output.exists()
     assert "RHEL-1" in output.read_text(encoding="utf-8")
+
+
+def test_cli_warns_on_malformed_tracker(tmp_path, capsys):
+    from auto_bug_fix import dossier_human
+
+    path = tmp_path / "dossier.md"
+    path.write_text(format_dossier(_dossier()), encoding="utf-8")
+    (tmp_path / "RHEL-1_20260101.json").write_text("{not json", encoding="utf-8")
+
+    assert dossier_human.main([str(path)]) == 0
+
+    captured = capsys.readouterr()
+    assert "Could not read tracker JSON" in captured.err
+    output = tmp_path / "dossier_human.md"
+    assert "| Outcome | **not recorded** |" in output.read_text(encoding="utf-8")
+
+
+def test_large_test_file_list_is_summarized_and_collapsible():
+    dossier = Dossier(issue_id="RHEL-9")
+    test_files = [f"tests/test_{index}.c" for index in range(250)]
+    dossier.add(
+        "Semantic triage",
+        json.dumps({"test_files": test_files}),
+        "Phase 0.5",
+    )
+
+    text = format_dossier_human(dossier)
+
+    assert "- **Test files ported:** 250" in text
+    assert "<summary>Test files ported</summary>" in text
+    assert "`tests/test_249.c`" in text
+
+
+def test_large_patch_table_is_capped_to_largest_churn():
+    blocks = []
+    for index in range(60):
+        added = "+add\n" * (100 if index == 59 else 1)
+        blocks.append(
+            f"diff --git a/f{index:02d}.c b/f{index:02d}.c\n"
+            f"--- a/f{index:02d}.c\n"
+            f"+++ b/f{index:02d}.c\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            f"{added}"
+        )
+    dossier = Dossier(issue_id="RHEL-10")
+    dossier.add("Candidate patch", "".join(blocks), "Phase 5")
+
+    text = format_dossier_human(dossier)
+
+    rows = [line for line in text.splitlines() if line.startswith("| `f")]
+    assert len(rows) == 50
+    assert "| `f59.c` | modified | 100 | 1 |" in text
+    assert (
+        "_Showing the 50 files with the largest churn; 10 more in `dossier.md`._"
+        in text
+    )
+
+
+def test_quoted_diff_path_is_unquoted():
+    patch = (
+        'diff --git "a/foo bar.c" "b/foo bar.c"\n'
+        '--- "a/foo bar.c"\n'
+        '+++ "b/foo bar.c"\n'
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    dossier = Dossier(issue_id="RHEL-11")
+    dossier.add("Candidate patch", patch, "Phase 5")
+
+    text = format_dossier_human(dossier)
+
+    assert "| `foo bar.c` | modified | 1 | 1 |" in text
+    assert '"a/foo bar.c"' not in text
+
+
+def test_parse_old_format_keeps_sections_after_inner_fence():
+    """Old dossiers use 3-backtick fences; an inner block must not truncate."""
+    text = (
+        "# Bug-Fix Porting Dossier: RHEL-OLD\n"
+        "\n"
+        "**CVE-2026-0002**\n"
+        "\n"
+        "- **Source branch**: main\n"
+        "- **Target branch**: target\n"
+        "- **Fix commit**: abc\n"
+        "- **Cherry-pick path**: resolved\n"
+        "- **Generated**: 2026-01-01T00:00:00+00:00\n"
+        "\n"
+        "---\n"
+        "\n"
+        "## Fused resolution session report\n"
+        "\n"
+        "**Source**: Phase 2+3a\n"
+        "\n"
+        "```\n"
+        "## A. Resolve\n"
+        "Took the fix bytes.\n"
+        "\n"
+        "```bash\n"
+        "echo hi\n"
+        "```\n"
+        "\n"
+        "## C. Build & test\n"
+        "PASS\n"
+        "\n"
+        "## D. Checks & regeneration\n"
+        "OK\n"
+        "\n"
+        "## F. Commit\n"
+        "committed\n"
+        "```\n"
+        "\n"
+        "## Candidate patch\n"
+        "\n"
+        "**Source**: Phase 5\n"
+        "\n"
+        "```\n"
+        "diff --git a/foo.c b/foo.c\n"
+        "--- a/foo.c\n"
+        "+++ b/foo.c\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "```\n"
+    )
+
+    parsed = parse_dossier_markdown(text)
+
+    assert [item.label for item in parsed.items] == [
+        "Fused resolution session report",
+        "Candidate patch",
+    ]
+    report = parsed.items[0].content
+    assert "```bash" in report
+    for heading in (
+        "## C. Build & test",
+        "## D. Checks & regeneration",
+        "## F. Commit",
+    ):
+        assert heading in report
+
+    human = format_dossier_human(parsed)
+    assert "#### C. Build & test" in human
+    assert "#### F. Commit" in human

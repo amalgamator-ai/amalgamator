@@ -8,11 +8,18 @@ from __future__ import annotations
 import ast
 import json
 import re
+from bisect import bisect_right
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from auto_bug_fix.git_tools import COAUTHOR_TRAILERS
+
+# The review view is deliberately bounded: a reference dossier can carry
+# hundreds of changed files and test paths, and an unbounded table turns the
+# "review-first" page back into the audit record it is meant to summarize.
+LIST_LIMIT = 20
+PATCH_TABLE_LIMIT = 50
 
 
 @dataclass
@@ -190,6 +197,34 @@ def _demote_headings(text: str, levels: int = 2) -> str:
     return re.sub(r"^(#{1,6})\s", repl, text, flags=re.MULTILINE)
 
 
+def _unquote_git_path(value: str) -> str:
+    """Decode git's C-style quoted path (``"a/foo bar"``)."""
+    if not (value.startswith('"') and value.endswith('"')):
+        return value
+    try:
+        decoded = ast.literal_eval(value)
+    except (ValueError, SyntaxError):
+        return value.strip('"')
+    if not isinstance(decoded, str):
+        return value.strip('"')
+    # git octal-escapes non-ASCII bytes; recover the UTF-8 text when possible.
+    try:
+        return decoded.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return decoded
+
+
+def _diff_git_path(line: str) -> str:
+    """The post-image path from a ``diff --git`` header, quoted or not."""
+    rest = line[len("diff --git ") :]
+    quoted = re.findall(r'"(?:\\.|[^"\\])*"', rest)
+    if len(quoted) >= 2:
+        path = _unquote_git_path(quoted[-1])
+        return path[2:] if path.startswith("b/") else path
+    match = re.search(r" b/(.+)$", rest)
+    return match.group(1) if match else rest
+
+
 def _patch_stats(text: str) -> list[_PatchFile]:
     files: OrderedDict[str, _PatchFile] = OrderedDict()
     current: _PatchFile | None = None
@@ -200,8 +235,7 @@ def _patch_stats(text: str) -> list[_PatchFile]:
     # newlines only.
     for line in text.split("\n"):
         if line.startswith("diff --git "):
-            match = re.search(r" b/(.+)$", line)
-            path = match.group(1) if match else line
+            path = _diff_git_path(line)
             if path not in files:
                 files[path] = _PatchFile(path=path)
             current = files[path]
@@ -234,10 +268,19 @@ def _patch_stats(text: str) -> list[_PatchFile]:
     return list(files.values())
 
 
-def _format_list(values: object, empty: str = "none") -> str:
+def _format_list(
+    values: object,
+    empty: str = "none",
+    limit: int = LIST_LIMIT,
+) -> str:
     if not isinstance(values, list) or not values:
         return empty
-    return ", ".join(f"`{_cell(value)}`" for value in values)
+    shown = values[:limit]
+    rendered = ", ".join(f"`{_cell(value)}`" for value in shown)
+    remaining = len(values) - len(shown)
+    if remaining:
+        rendered += f" (and {remaining} more)"
+    return rendered
 
 
 def _render_triage(data: dict | None) -> list[str]:
@@ -256,7 +299,19 @@ def _render_triage(data: dict | None) -> list[str]:
         f"- **Files intentionally skipped:** "
         f"{_format_list(data.get('files_to_skip'))}"
     )
-    lines.append(f"- **Test files ported:** {_format_list(data.get('test_files'))}")
+    test_files = data.get("test_files")
+    if isinstance(test_files, list) and test_files:
+        lines.append(f"- **Test files ported:** {len(test_files)}")
+        lines += [
+            "",
+            "<details><summary>Test files ported</summary>",
+            "",
+            _format_list(test_files, limit=len(test_files)),
+            "",
+            "</details>",
+        ]
+    else:
+        lines.append("- **Test files ported:** none")
 
     clusters = data.get("clusters")
     if isinstance(clusters, list) and clusters:
@@ -348,14 +403,6 @@ def _render_section(label: str, item: DossierItem) -> list[str]:
 
 
 def _render_patch(item: DossierItem | None, candidate_patch: str) -> list[str]:
-    if item is None:
-        return ["### Patch", "", "_Not recorded._"]
-    files = _patch_stats(item.content)
-    added = sum(file.added for file in files)
-    removed = sum(file.removed for file in files)
-    counts = f"+{added}/−{removed}"
-    if any(file.binary for file in files):
-        counts += f", {sum(1 for file in files if file.binary)} binary"
     lines = [
         "### Patch",
         "",
@@ -364,16 +411,35 @@ def _render_patch(item: DossierItem | None, candidate_patch: str) -> list[str]:
             if candidate_patch
             else "- **Patch file:** not recorded"
         ),
+    ]
+    if item is None:
+        lines += ["", "_Patch details not recorded._"]
+        return lines
+    files = _patch_stats(item.content)
+    added = sum(file.added for file in files)
+    removed = sum(file.removed for file in files)
+    counts = f"+{added}/−{removed}"
+    if any(file.binary for file in files):
+        counts += f", {sum(1 for file in files if file.binary)} binary"
+    lines += [
         f"- **Files changed:** {len(files)}",
         f"- **Line counts:** {counts} (summed across commits)",
         "",
     ]
     if files:
+        shown = files
+        if len(files) > PATCH_TABLE_LIMIT:
+            # Largest churn first; stable sort keeps patch order for ties.
+            shown = sorted(
+                files,
+                key=lambda file: file.added + file.removed,
+                reverse=True,
+            )[:PATCH_TABLE_LIMIT]
         lines += [
             "| File | Status | + | − |",
             "|---|---|---:|---:|",
         ]
-        for file in files:
+        for file in shown:
             if file.binary:
                 lines.append(f"| `{_cell(file.path)}` | binary | — | — |")
                 continue
@@ -381,6 +447,13 @@ def _render_patch(item: DossierItem | None, candidate_patch: str) -> list[str]:
                 f"| `{_cell(file.path)}` | {file.status} | "
                 f"{file.added} | {file.removed} |"
             )
+        remaining = len(files) - len(shown)
+        if remaining:
+            lines += [
+                "",
+                f"_Showing the {len(shown)} files with the largest churn; "
+                f"{remaining} more in `dossier.md`._",
+            ]
     else:
         lines.append("_Could not parse the patch content._")
     return lines
@@ -444,9 +517,8 @@ def _review_focus(
     skipped = (triage or {}).get("files_to_skip")
     if isinstance(skipped, list) and skipped:
         focus.append(
-            "Intentionally skipped files: "
-            + ", ".join(f"`{_cell(path)}`" for path in skipped)
-            + ". Confirm they are generated or not needed."
+            f"Intentionally skipped files: {_format_list(skipped)}. "
+            "Confirm they are generated or not needed."
         )
     if any(strategy.outcome.startswith("conflict") for strategy in dossier.strategies):
         focus.append(
@@ -706,7 +778,98 @@ def format_dossier_human(
 
 
 _HEADER_RE = re.compile(r"^- \*\*(.+?)\*\*: (.*)$")
-_FENCE_RE = re.compile(r"^(`{3,})\s*$")
+_FENCE_RE = re.compile(r"^(`{3,})[ \t]*$")
+_ITEM_HEADER_RE = re.compile(
+    r"^## (?P<label>[^\n]+)\n"
+    r"\n"
+    r"\*\*Source\*\*: (?P<source>[^\n]*)\n"
+    r"\n"
+    r"(?P<fence>`{3,})[ \t]*\n",
+    re.MULTILINE,
+)
+_SPECIAL_SECTION_RE = re.compile(
+    r"^## (?P<label>Strategies Attempted|Commit Trailers)[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def _region_end(position: int, starts: list[int], text_len: int) -> int:
+    """End of the region beginning at *position*."""
+    index = bisect_right(starts, position)
+    return starts[index] if index < len(starts) else text_len
+
+
+def _special_sections(text: str, start: int) -> list[re.Match[str]]:
+    """Locate the two summary sections that have no ``**Source**`` line.
+
+    A heading with the same text inside an evidence item is not a section
+    boundary; require the section's own body shape so the parser does not
+    split a resolution report that happens to mention it.
+    """
+    sections: list[re.Match[str]] = []
+    for match in _SPECIAL_SECTION_RE.finditer(text, start):
+        rest = text[match.end() :].lstrip("\n")
+        if match.group("label") == "Strategies Attempted":
+            if not rest.startswith("- **"):
+                continue
+        elif not re.match(r"`{3,}[ \t]*(?:\n|$)", rest):
+            continue
+        sections.append(match)
+    return sections
+
+
+def _item_content(text: str, match: re.Match[str], end: int) -> str:
+    """Bytes of one item, including inner fences in older dossiers.
+
+    Old dossiers use a plain three-backtick fence around every item, so a
+    resolution report that contains its own fenced block would end the item
+    at the first inner fence and silently drop the remaining sections. The
+    closing fence is the last matching fence before the next item/section,
+    which is unambiguous for generated dossiers in both formats.
+    """
+    fence = match.group("fence")
+    close_re = re.compile(r"^" + re.escape(fence) + r"[ \t]*$", re.MULTILINE)
+    closes = list(close_re.finditer(text, match.end(), end))
+    content = text[match.end() : closes[-1].start() if closes else end]
+    return content[:-1] if content.endswith("\n") else content
+
+
+def _parse_strategies(block: str) -> list[StrategyAttempt]:
+    strategies: list[StrategyAttempt] = []
+    current: StrategyAttempt | None = None
+    for line in block.split("\n"):
+        match = re.match(r"^- \*\*(.+?)\*\*$", line)
+        if match:
+            if current is not None:
+                strategies.append(current)
+            current = StrategyAttempt(strategy=match.group(1), outcome="")
+        elif current is not None and "Outcome (deterministic):" in line:
+            current.outcome = line.split("Outcome (deterministic):", 1)[1].strip()
+        elif current is not None and "Commentary (LLM):" in line:
+            current.commentary = line.split("Commentary (LLM):", 1)[1].strip()
+    if current is not None:
+        strategies.append(current)
+    return strategies
+
+
+def _parse_trailers(block: str, trailers: dict[str, str]) -> None:
+    lines = block.split("\n")
+    fence = ""
+    start = 0
+    for index, line in enumerate(lines):
+        match = _FENCE_RE.match(line.strip())
+        if match:
+            fence = match.group(1)
+            start = index + 1
+            break
+    if not fence:
+        return
+    for line in lines[start:]:
+        if line.strip() == fence:
+            break
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            trailers[key] = value
 
 
 def parse_dossier_markdown(text: str) -> Dossier:
@@ -746,73 +909,28 @@ def parse_dossier_markdown(text: str) -> Dossier:
         elif key == "Generated":
             dossier.created_at = value
 
-    index = separator + 1
+    body_start = min(len(text), len("\n".join(lines[: separator + 1])) + 1)
+    item_matches = list(_ITEM_HEADER_RE.finditer(text, body_start))
+    special_matches = _special_sections(text, body_start)
+    starts = sorted(
+        [match.start() for match in item_matches]
+        + [match.start() for match in special_matches]
+    )
 
-    while index < len(lines):
-        if not lines[index].startswith("## "):
-            index += 1
-            continue
-        label = lines[index][3:].strip()
-        index += 1
+    for match in item_matches:
+        end = _region_end(match.start(), starts, len(text))
+        dossier.add(
+            match.group("label").strip(),
+            _item_content(text, match, end),
+            match.group("source").strip(),
+        )
 
-        if label == "Strategies Attempted":
-            strategy: StrategyAttempt | None = None
-            while index < len(lines) and not lines[index].startswith("## "):
-                line = lines[index]
-                match = re.match(r"^- \*\*(.+?)\*\*$", line)
-                if match:
-                    if strategy is not None:
-                        dossier.strategies.append(strategy)
-                    strategy = StrategyAttempt(strategy=match.group(1), outcome="")
-                elif strategy is not None and "Outcome (deterministic):" in line:
-                    strategy.outcome = line.split("Outcome (deterministic):", 1)[
-                        1
-                    ].strip()
-                elif strategy is not None and "Commentary (LLM):" in line:
-                    strategy.commentary = line.split("Commentary (LLM):", 1)[1].strip()
-                index += 1
-            if strategy is not None:
-                dossier.strategies.append(strategy)
-            continue
-
-        if label == "Commit Trailers":
-            while index < len(lines) and lines[index].strip() != "```":
-                index += 1
-            index += 1
-            while index < len(lines) and lines[index].strip() != "```":
-                if ": " in lines[index]:
-                    key, value = lines[index].split(": ", 1)
-                    dossier.trailers[key] = value
-                index += 1
-            index += 1
-            continue
-
-        source = ""
-        while index < len(lines) and not lines[index].startswith("**Source**: "):
-            if lines[index].startswith("## "):
-                break
-            index += 1
-        if index < len(lines) and lines[index].startswith("**Source**: "):
-            source = lines[index][len("**Source**: ") :].strip()
-            index += 1
-
-        fence = ""
-        while index < len(lines) and not _FENCE_RE.match(lines[index].strip()):
-            if lines[index].startswith("## "):
-                break
-            index += 1
-        if index < len(lines):
-            match = _FENCE_RE.match(lines[index].strip())
-            if match:
-                fence = match.group(1)
-        if not fence:
-            continue
-        index += 1
-        content: list[str] = []
-        while index < len(lines) and lines[index].strip() != fence:
-            content.append(lines[index])
-            index += 1
-        index += 1
-        dossier.add(label, "\n".join(content), source)
+    for match in special_matches:
+        end = _region_end(match.start(), starts, len(text))
+        block = text[match.end() : end]
+        if match.group("label") == "Strategies Attempted":
+            dossier.strategies.extend(_parse_strategies(block))
+        else:
+            _parse_trailers(block, dossier.trailers)
 
     return dossier
