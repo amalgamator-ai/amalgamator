@@ -503,8 +503,8 @@ def test_pre_red_facts_classify_paths(tmp_path):
     assert "single commit" in facts
     assert "A absent" in facts and "new.c" in facts
     assert "M diverged" in facts and "base.c" in facts
-    # Identical paths collapse to a count: they need no inspection.
     assert "identical on target and base" in facts
+    assert "M same" in facts and "same.c" in facts
     assert "M absent" in facts and "moved.c" in facts
     assert "same name on target: other/moved.c" in facts
     # gone.c has no target equivalent: a genuine missing-package candidate.

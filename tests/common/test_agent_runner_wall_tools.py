@@ -128,35 +128,17 @@ def test_dedup_collapses_identical_results_only() -> None:
     assert _dedup_tool_result(cache, "read:{}", "short") == "short"
 
 
-def test_test_command_cache_recognises_configured_commands() -> None:
-    from common.agent_runner import _cacheable_test_command
+def test_batch_respects_the_session_allowlist(tmp_path) -> None:
+    """A read-only allowlist must not gain write/shell access via batch."""
+    from common.agent_runner import _tool_batch
 
-    cmds = ["make check", "export PATH=/opt/tcl/bin:$PATH\n./runtest --single unit/x"]
-    assert _cacheable_test_command("make check", cmds)
-    assert _cacheable_test_command("cd repo && make  check", cmds)
-    assert _cacheable_test_command(
-        "export PATH=/opt/tcl/bin:$PATH; ./runtest --single unit/x", cmds
-    )
-    assert not _cacheable_test_command("make", cmds)
-    assert not _cacheable_test_command("make check", None)
-
-
-def test_tracked_fingerprint_ignores_build_output(tmp_path) -> None:
-    import subprocess
-
-    from common.agent_runner import _tracked_fingerprint
-
-    repo = tmp_path / "r"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
-    (repo / "a.c").write_text("one\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
-    first = _tracked_fingerprint(str(repo))
-    assert first
-    (repo / "build.o").write_text("binary\n")  # untracked build output
-    assert _tracked_fingerprint(str(repo)) == first
-    (repo / "a.c").write_text("two\n")  # tracked source edit
-    assert _tracked_fingerprint(str(repo)) != first
+    actions = [
+        {"tool": "write_file", "args": {"path": "x.txt", "content": "no"}},
+        {"tool": "bash", "args": {"command": "echo hi"}},
+        {"tool": "read_file", "args": {"path": "x.txt"}},
+    ]
+    out = _tool_batch(actions, str(tmp_path), allowed_names={"read_file"})
+    assert "unknown tool 'write_file'" in out
+    assert "unknown tool 'bash'" in out
+    assert "unknown tool 'read_file'" not in out
+    assert not (tmp_path / "x.txt").exists()

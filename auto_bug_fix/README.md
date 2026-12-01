@@ -167,60 +167,22 @@ boundary a session gets a wrap-up request, a short grace, and an
   case where it corrected the port. The review always carries a stat overview
   of the fix and the applied diff rather than the full text.
 
-- `wall_optimizations: true` — 4b-only request-side mode (LiteLLM loop only):
-  adds `apply_patch`, `edit_file`, `batch` and `run_checks` (compact exit code,
+- `wall_optimizations: true` — request-side tool mode for the bounded
+  single-purpose sessions (4b and the aux phases; LiteLLM loop only): adds
+  `apply_patch`, `edit_file`, `batch` and `run_checks` (compact exit code,
   error lines, log tail and log path outside the repo), and collapses a
   byte-identical repeated tool result to an "unchanged" marker. It is not
   offered during resolution: a measured A/B raised containerd's resolution from
-  203 s / 0.97 M tokens (39 turns) to 297–327 s / 1.6–2.0 M (60 turns), because
-  the extra tools invited more verification than they saved in edits.
+  203 s / 0.97 M tokens (39 turns) to 297–327 s / 1.6–2.0 M (60 turns).
 - `resolution_effort` — optional reasoning effort for the fused resolver and
   its per-chunk retries (`inherit` or absent keeps `claude.effort`). Resolution
   is the dominant phase in the expensive cases, so its effort is the largest
   wall lever; the profile's `params.reasoning_effort` is rewritten only when
   the profile already declares it (same rule as triage). The fused prompt omits
-  its Task E self-review when `blind_review` runs Phase 3a.2: that agent
+  its Task E self-review only when 3a.2 cannot be gated off (thresholds at
+  0): that agent
   performs the same independent pass with fresh context (measured on runc:
   1,673 s / 22.6 M -> 1,441 s / 17.2 M, verdict unchanged).
-- `cache_test_results: true` — optional; a successful run of the case's test
-  command is replayed while the tracked source tree is unchanged (build
-  artifacts are untracked and do not invalidate it). Measured on the rsync
-  hardening benchmark: zero hits, because the resolver edits between every test
-  run and only re-runs after failures — so it stays off by default. Caching
-  *failures* (marked as replayed) is the promising refinement.
-- **Deterministic pre-RED (`pre_red_fast_tests`, default on).** When every
-  production path the fix changes is byte-identical on the target (its hunks
-  apply as written), or every test file's per-file patch applies cleanly, the
-  session is skipped: the tests are checked out from the fix commit (or applied
-  hunk-for-hunk), committed as `test-port:`, and Phase 1's RED check still
-  validates them. Packaging repositories keep the session (the change must go
-  through a carrier). Measured on pcre2: 51 s / 75k -> **18 s / 0** model tokens.
-- `review_min_conflicts` / `review_min_resolved_hunks` (default 0 = review
-  every resolution): Phase 3a.2 runs only when more than this many files
-  conflicted or the resolution changed more than this many hunks in them.
-  File count alone misses the risky shape — one file carrying the whole
-  adaptation — so the hunk count keeps the review on substantial
-  single-file ports. The `quick` profile sets 5 files / 25 hunks.
-- **Wall budgets** — every LLM phase carries a hard session budget:
-  `pre_red_wall_minutes` (25), `triage_wall_minutes` (25) with
-  `triage_max_iterations` (80), `resolution_wall_minutes` (90),
-  `review_wall_minutes` (20), `aux_wall_minutes` (25, cluster plan/repair, test
-  port, build-error recovery, post-resolution check) and
-  `phase_4b_wall_minutes` (90) with `phase_4b_max_iterations` (450) and
-  `phase_4b_wrapup_at` (400). At the budget the loop sends a wrap-up request and
-  stops after a 25-turn grace. All retries, including the per-chunk resolver,
-  inherit the same iteration/idle caps. These bounds target the PHP 8.1
-  pathology measured on 2026-11-22: two unbounded retries ran 828 and 495
-  turns (~2 h each) because only the first fused attempt was capped.
-- **Phase 4b context** — the prompt carries a bounded `<state_brief>` (HEAD,
-  unresolved conflicts, force-resolve reason, commit stat, baseline exits, RED
-  output, the last three dossier entries and last six strategies) and the full
-  dossier is written to `phase_4b_dossier.md`. 4b is the longest session in the
-  suite (PHP 8.3 spent 592 turns / 62.7 M input tokens); resending the whole
-  dossier on every turn dominated its cost. The result-file names are given as
-  exact absolute paths: a session that wrote `run_and_fix_success.txt` next to
-  (not inside) the output directory left the pipeline without a verdict and
-  escalated a run whose build and tests had passed.
 
 - **Pre-RED leftovers.** A session that runs the project's build can leave
   artifacts in the pipeline's leftovers commit. That commit now excludes

@@ -29,7 +29,6 @@ any model's context limit (100K, 262K, etc.):
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -966,6 +965,7 @@ def _execute_tool(
     read_cap: int = 50_000,
     bash_cap: int = 30_000,
     wall_optimizations: bool = False,
+    allowed_names: set[str] | None = None,
 ) -> str:
     """Execute a single tool call and return the result as a string."""
     arguments = _normalize_args(name, arguments)
@@ -1002,6 +1002,7 @@ def _execute_tool(
                 bash_timeout=bash_timeout,
                 read_cap=read_cap,
                 bash_cap=bash_cap,
+                allowed_names=allowed_names,
             )
         elif name == "run_checks" and wall_optimizations:
             return _tool_run_checks(
@@ -1052,6 +1053,14 @@ def _tool_write_file(path: str, content: str, cwd: str) -> str:
         return f"Successfully wrote {len(content)} chars to {resolved}"
     except Exception as e:
         return f"Error writing {resolved}: {e}"
+
+
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill a session-leading process and its whole group."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        proc.kill()
 
 
 def _tool_bash(
@@ -1167,13 +1176,17 @@ def _tool_apply_patch(patch: str, cwd: str) -> str:
 def _tool_edit_file(path: str, old_string: str, new_string: str, cwd: str) -> str:
     """Replace one exact occurrence of *old_string* in *path*."""
     resolved = Path(path) if Path(path).is_absolute() else Path(cwd) / path
-    try:
-        content = resolved.read_text(errors="replace")
-    except Exception as e:
-        return f"Error reading {resolved}: {e}"
     if not old_string:
         return "Error: old_string is empty; use write_file for a full rewrite"
-    count = content.count(old_string)
+    old_bytes = old_string.encode("utf-8")
+    new_bytes = new_string.encode("utf-8")
+    try:
+        # Bytes end to end: no decode (non-UTF-8 survives) and no newline
+        # translation (CRLF files keep their endings).
+        content = resolved.read_bytes()
+    except Exception as e:
+        return f"Error reading {resolved}: {e}"
+    count = content.count(old_bytes)
     if count == 0:
         return (
             f"Error: old_string not found in {resolved}. Re-read the file and "
@@ -1185,10 +1198,10 @@ def _tool_edit_file(path: str, old_string: str, new_string: str, cwd: str) -> st
             "more surrounding lines so it is unique, or use apply_patch."
         )
     try:
-        resolved.write_text(content.replace(old_string, new_string, 1))
+        resolved.write_bytes(content.replace(old_bytes, new_bytes, 1))
     except Exception as e:
         return f"Error writing {resolved}: {e}"
-    return f"Edited {resolved}: replaced 1 occurrence ({len(new_string)} chars)"
+    return f"Edited {resolved}: replaced 1 occurrence ({len(new_bytes)} bytes)"
 
 
 def _tool_batch(
@@ -1197,6 +1210,7 @@ def _tool_batch(
     bash_timeout: int = DEFAULT_BASH_TIMEOUT,
     read_cap: int = 50_000,
     bash_cap: int = 30_000,
+    allowed_names: set[str] | None = None,
 ) -> str:
     """Execute several tool calls in one turn, returning labelled results."""
     if isinstance(actions, str):
@@ -1223,7 +1237,12 @@ def _tool_batch(
         if not isinstance(args, dict):
             results.append(f"[{i}] {name}: Error: args must be an object")
             continue
-        if name == "batch" or name not in _ALL_WALL_AWARE_NAMES:
+        # The session's allowlist governs: a read-only configuration must not
+        # gain write/shell access through batched actions.
+        permitted = (
+            allowed_names if allowed_names is not None else _ALL_WALL_AWARE_NAMES
+        )
+        if name == "batch" or name not in permitted:
             results.append(f"[{i}] {name}: Error: unknown tool '{name}'")
             continue
         out = _execute_tool(
@@ -1234,6 +1253,7 @@ def _tool_batch(
             read_cap=read_cap,
             bash_cap=bash_cap,
             wall_optimizations=True,
+            allowed_names=allowed_names,
         )
         if len(out) > _BATCH_RESULT_CHARS:
             out = (
@@ -1271,22 +1291,26 @@ def _tool_run_checks(
         log_path = log_dir / f"{i:02d}-{slug}.log"
         started = time.time()
         try:
-            result = subprocess.run(
+            # Own process group, like _tool_bash: a build that leaves children
+            # running must not outlive its timeout.
+            proc = subprocess.Popen(
                 command,
                 shell=True,
                 cwd=cwd,
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
+                start_new_session=True,
             )
-            output = (result.stdout or "") + (
-                "\n" + result.stderr if result.stderr else ""
-            )
-            code: int | str = result.returncode
-        except subprocess.TimeoutExpired as e:
-            output = (e.stdout or "") if isinstance(e.stdout, str) else ""
-            output += f"\n[timed out after {timeout}s]"
-            code = "timeout"
+            try:
+                out_text, err_text = proc.communicate(timeout=timeout)
+                output = (out_text or "") + ("\n" + err_text if err_text else "")
+                code: int | str = proc.returncode
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                output = f"[timed out after {timeout}s]"
+                code = "timeout"
         except Exception as e:  # pragma: no cover - defensive
             output = f"[failed to run: {e}]"
             code = "error"
@@ -1311,68 +1335,6 @@ def _tool_run_checks(
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n[... {len(text) - max_chars} chars truncated]"
     return text
-
-
-def _tracked_fingerprint(cwd: str | None) -> str | None:
-    """Fingerprint of the tracked tree (staged, unstaged and untracked-ignored).
-
-    Build artifacts are untracked, so they do not invalidate a test result:
-    what matters is whether the sources the test exercises changed.
-    """
-    if not cwd:
-        return None
-    try:
-        status = subprocess.run(
-            [
-                "git",
-                "-c",
-                "safe.directory=*",
-                "-C",
-                cwd,
-                "status",
-                "--porcelain",
-                "--untracked-files=no",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        diff = subprocess.run(
-            ["git", "-c", "safe.directory=*", "-C", cwd, "diff", "--binary"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    except Exception:
-        return None
-    if status.returncode != 0 or diff.returncode != 0:
-        return None
-    digest = hashlib.sha256()
-    digest.update(status.stdout.encode("utf-8", "replace"))
-    digest.update(b"\0")
-    digest.update(diff.stdout.encode("utf-8", "replace"))
-    return digest.hexdigest()
-
-
-def _cacheable_test_command(command: str, commands: list[str] | None) -> bool:
-    """Whether *command* runs one of the configured test commands.
-
-    A configured command can set up its environment on earlier lines; the last
-    non-empty line is the invocation itself, which is what the agent repeats
-    (possibly chained with ``;`` or ``cd``). Matching that line keeps unrelated
-    shell commands out of the cache.
-    """
-    if not commands:
-        return False
-    text = " ".join(command.split())
-    for candidate in commands:
-        lines = [line.strip() for line in candidate.splitlines() if line.strip()]
-        if not lines:
-            continue
-        invocation = " ".join(lines[-1].split())
-        if len(invocation) >= 8 and invocation in text:
-            return True
-    return False
 
 
 def _dedup_tool_result(cache: dict[str, str], sig: str, raw: str) -> str:
@@ -1544,8 +1506,6 @@ class LiteLLMAgentRunner(AgentRunner):
                 idle_turns=getattr(config, "idle_turns", None),
                 max_wall_seconds=getattr(config, "max_wall_seconds", None),
                 wall_optimizations=getattr(config, "wall_optimizations", False),
-                cache_test_results=getattr(config, "cache_test_results", False),
-                test_cache_commands=getattr(config, "test_cache_commands", None),
             )
             timing.name = step.name
 
@@ -1593,8 +1553,6 @@ class LiteLLMAgentRunner(AgentRunner):
         idle_turns: int | None = None,
         max_wall_seconds: int | None = None,
         wall_optimizations: bool = False,
-        cache_test_results: bool = False,
-        test_cache_commands: list[str] | None = None,
     ) -> StepTiming:
         """Core tool-use loop: prompt -> tool calls -> execute -> repeat.
 
@@ -1679,33 +1637,7 @@ class LiteLLMAgentRunner(AgentRunner):
         recent_xml_sigs: list[str] = []
         compaction_count = 0
         result_cache: dict[str, str] = {}
-        test_cache: dict[str, tuple[str, str]] = {}
         session_started = time.monotonic()
-
-        def cached_test(command: object) -> str | None:
-            """A previous passing result for this test command, same tree."""
-            if not cache_test_results or not isinstance(command, str):
-                return None
-            if not _cacheable_test_command(command, test_cache_commands):
-                return None
-            fingerprint = _tracked_fingerprint(cwd)
-            if fingerprint is None:
-                return None
-            hit = test_cache.get(" ".join(command.split()))
-            if hit and hit[0] == fingerprint:
-                return hit[1]
-            return None
-
-        def remember_test(command: object, result: str) -> None:
-            if not cache_test_results or not isinstance(command, str):
-                return
-            if not _cacheable_test_command(command, test_cache_commands):
-                return
-            if "[exit code:" in result:
-                return
-            fingerprint = _tracked_fingerprint(cwd)
-            if fingerprint is not None:
-                test_cache[" ".join(command.split())] = (fingerprint, result)
 
         wall_wrapup_sent = False
         wall_grace_iters = 0
@@ -1977,34 +1909,22 @@ class LiteLLMAgentRunner(AgentRunner):
                         f"{Fore.YELLOW}  Tool: {fn_name}"
                         f"({_summarize_args(fn_args)}){Style.RESET_ALL}"
                     )
-                    cached = (
-                        cached_test(fn_args.get("command"))
-                        if fn_name == "bash"
-                        else None
+                    result = _execute_tool(
+                        fn_name,
+                        fn_args,
+                        cwd,
+                        bash_timeout=effective_timeout,
+                        read_cap=read_cap,
+                        bash_cap=bash_cap,
+                        wall_optimizations=wall_optimizations,
+                        allowed_names=allowed_names,
                     )
-                    if cached is not None:
-                        result = (
-                            "[cached: no tracked change since this command last "
-                            f"passed]\n{cached}"
+                    if wall_optimizations:
+                        result = _dedup_tool_result(
+                            result_cache,
+                            f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
+                            result,
                         )
-                    else:
-                        result = _execute_tool(
-                            fn_name,
-                            fn_args,
-                            cwd,
-                            bash_timeout=effective_timeout,
-                            read_cap=read_cap,
-                            bash_cap=bash_cap,
-                            wall_optimizations=wall_optimizations,
-                        )
-                        if wall_optimizations:
-                            result = _dedup_tool_result(
-                                result_cache,
-                                f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
-                                result,
-                            )
-                        if fn_name == "bash":
-                            remember_test(fn_args.get("command"), result)
                     print(
                         f"  Result: {result[:200]}"
                         f"{'...' if len(result) > 200 else ''}"
@@ -2064,32 +1984,22 @@ class LiteLLMAgentRunner(AgentRunner):
                 print(
                     f"{Fore.YELLOW}  Tool: {fn_name}({_summarize_args(fn_args)}){Style.RESET_ALL}"
                 )
-                cached = (
-                    cached_test(fn_args.get("command")) if fn_name == "bash" else None
+                result = _execute_tool(
+                    fn_name,
+                    fn_args,
+                    cwd,
+                    bash_timeout=effective_timeout,
+                    read_cap=read_cap,
+                    bash_cap=bash_cap,
+                    wall_optimizations=wall_optimizations,
+                    allowed_names=allowed_names,
                 )
-                if cached is not None:
-                    result = (
-                        "[cached: no tracked change since this command last "
-                        f"passed]\n{cached}"
+                if wall_optimizations:
+                    result = _dedup_tool_result(
+                        result_cache,
+                        f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
+                        result,
                     )
-                else:
-                    result = _execute_tool(
-                        fn_name,
-                        fn_args,
-                        cwd,
-                        bash_timeout=effective_timeout,
-                        read_cap=read_cap,
-                        bash_cap=bash_cap,
-                        wall_optimizations=wall_optimizations,
-                    )
-                    if wall_optimizations:
-                        result = _dedup_tool_result(
-                            result_cache,
-                            f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}",
-                            result,
-                        )
-                    if fn_name == "bash":
-                        remember_test(fn_args.get("command"), result)
                 print(f"  Result: {result[:200]}{'...' if len(result) > 200 else ''}")
 
                 messages.append(

@@ -659,7 +659,6 @@ def test_fused_resolution_uses_one_prompt_and_keeps_blind_review(
     review = [p for p in seen_prompts if "Independent Review Agent" in p]
     assert review
     assert "The full diff is omitted to save context" in review[0]
-    assert "Changed files:" in review[0]
     assert state.fused_resolution_ran is True
 
 
@@ -1189,6 +1188,60 @@ def test_blind_review_runs_on_a_substantial_single_file_conflict(mock_claude, tm
 
 
 @patch("auto_bug_fix.run_bug_fix.claude_run")
+def test_post_review_guard_runs_even_when_the_review_ran(mock_claude, tmp_path, caplog):
+    """The history/marker guard must hold in both branches.
+
+    A review that ran can rewrite history or commit markers just as one that
+    was gated off; the guard may not live only in the skip branch.
+    """
+    diverged = BASE.replace("    int c = 3;", "    int c = 99;")
+    rp, fix_sha, path = _build_repo(tmp_path, diverged)
+    config = _make_config(rp, fix_sha)
+    config.fused_resolution = True
+    config.build_command = "true"
+    config.test_command = "true"
+    config.review_min_conflicts = 0  # review always runs
+    state = _make_state()
+    state.triage_assessment = {"regeneration_commands": [], "files_to_skip": []}
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    tracker = Tracker(
+        issue_id="TEST-1", config_dict={}, model="test-model", output_dir=str(run_dir)
+    )
+
+    async def fake_claude_run(claude_config, prompts, tracker=None):
+        if "Independent Review Agent" in prompts[0]:
+            # The review session rewrites history: it moves HEAD off the
+            # resolution to the fix commit (not a descendant of the target
+            # base) and leaves a change behind.
+            _git(rp, "reset", "--hard", fix_sha)
+            path.write_text("int review_leftover;\n")
+        else:
+            resolved = diverged.replace("    int c = 99;", "    int c = 30; /* x */")
+            if path.read_text() != resolved:
+                path.write_text(resolved)
+                _git(rp, "add", "-A")
+                _git(rp, "commit", "-m", "backport")
+        return []
+
+    mock_claude.side_effect = fake_claude_run
+
+    with tracker.phase("test"):
+        cherry_pick_and_resolve(
+            config,
+            _make_claude_config(rp),
+            state,
+            tracker,
+            commit=fix_sha,
+            label="test port",
+        )
+
+    # The guard detected the rewrite and rejected the fused attempt (the
+    # per-chunk fallback may still resolve, so assert on the rejection).
+    assert "blind review rewrote history" in caplog.text
+
+
+@patch("auto_bug_fix.run_bug_fix.claude_run")
 def test_blind_review_skips_a_small_single_file_conflict(mock_claude, tmp_path):
     """Below both thresholds the review is skipped and the skip is gated."""
     diverged = BASE.replace("    int c = 3;", "    int c = 99;")
@@ -1232,5 +1285,8 @@ def test_blind_review_skips_a_small_single_file_conflict(mock_claude, tmp_path):
 
     assert result == "resolved"
     assert len(seen_prompts) == 1  # resolution only, no review session
+    # With the gate able to skip 3a.2, the in-session Task E self-review
+    # must stay: a gated-off review must not remove both review layers.
+    assert "E. REVIEW" in seen_prompts[0]
     gates = tracker._run.phases[-1].gate_decisions
     assert gates["blind_review"].startswith("skipped")

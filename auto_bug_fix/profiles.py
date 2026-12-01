@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+# Bump when any preset value changes, so a recorded profile/version pair
+# keeps explaining the numbers a run used.
 PROFILE_VERSION = 1
 PROFILE_NAMES = ("quick", "full")
 
@@ -29,7 +31,6 @@ _COMMON: dict[str, Any] = {
     "evidence_checks": True,
     "post_resolution_check": True,
     "blind_review": True,
-    "cache_test_results": False,
     "max_build_test_retries": 3,
     "pre_red_attempts": 2,
     "resolution_effort": "",
@@ -54,9 +55,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "phase_4b_wrapup_at": 400,
     },
     # full: quality first — review every resolution, three retries,
-    # looser budgets.
+    # looser budgets, and the deterministic pre-RED lane restricted to
+    # verbatim ports (byte-identical production paths only).
     "full": {
         **_COMMON,
+        "pre_red_fast_tests": False,
         "review_min_conflicts": 0,
         "review_min_resolved_hunks": 0,
         "max_resolution_retries": 3,

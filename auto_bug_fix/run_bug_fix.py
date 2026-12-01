@@ -135,12 +135,6 @@ def _phase_config(
             if wall_optimizations is not None
             else config.wall_optimizations
         ),
-        cache_test_results=config.cache_test_results,
-        test_cache_commands=(
-            [config.test_command]
-            if config.cache_test_results and config.test_command
-            else None
-        ),
         max_wall_seconds=max_wall_seconds,
         max_iterations=max_iterations,
         wrapup_at=wrapup_at,
@@ -963,8 +957,7 @@ def _compact_diff_overview(config: BugFixConfig, base_head: str) -> str:
     not HEAD, so the overview and the bytes the reviewer fetches agree. The
     explicit list is kept: an ablation measured that dropping it as
     "duplicated" cost ~30 extra exploration turns per resolver session, far
-    more than the list's own tokens. Both the stat and the list are capped for
-    very large ports.
+    more than the list's own tokens. Neither is capped.
     """
     stat = _overview_stat(config.repo_path, base_head)
     files = _named_paths(config.repo_path, "diff", "--name-only", base_head)
@@ -2282,7 +2275,7 @@ def _salvage_pre_red_leftovers(
         _run_git(repo, ["checkout", base_head, "--", *restore])
     if remove:
         _run_git(repo, ["rm", "-f", "--ignore-unmatch", "--", *remove])
-    _run_git(repo, ["add", "-A"])
+    _stage_session_leftovers(config)
     if _run_git(repo, ["diff", "--cached", "--quiet"]).exit_code != 0:
         git_commit(
             repo,
@@ -2695,11 +2688,18 @@ def _deterministic_pre_red(
         "recommendation": "PROCEED",
         "priority_files": [item.path for item in states],
         "reasoning": (
-            "Every production path the fix changes is byte-identical on the "
-            "target and its test files were ported verbatim from the fix; no "
-            "adaptation is needed. Prerequisites were not assessed by this "
-            "deterministic lane — the build and verification gates remain "
-            "the backstop for a helper the target may lack."
+            "Deterministic pre-RED lane, "
+            + (
+                "verbatim: every production path the fix changes is "
+                "byte-identical on the target"
+                if verbatim
+                else "test port: the fix's test patch applied cleanly onto "
+                "diverged production paths (their adaptation is "
+                "resolution's job)"
+            )
+            + "; the test files were ported without a session. Commit type "
+            "and prerequisites were not assessed by this lane — the build "
+            "and verification gates remain the backstop."
         ),
         "prerequisites": [],
         "test_files": tests_ported,
@@ -5135,7 +5135,7 @@ def _previous_failures_section(state: PipelineState) -> str:
 
 
 def _named_paths(repo_path: str, *args: str) -> str:
-    """One-file-per-line path list for the prompt (complete)."""
+    """One-file-per-line path list for the prompt, uncapped."""
     paths = [p for p in _git_lines(repo_path, *args) if p.strip()]
     return "\n".join(f"  - {p}" for p in paths) or "  (none)"
 
@@ -5343,7 +5343,7 @@ def phase_4b_run_and_fix(
         profile=phase_4b_profile,
         wall_minutes=config.phase_4b_wall_minutes,
         max_iterations=config.phase_4b_max_iterations,
-        wall_optimizations=True,
+        wall_optimizations=config.wall_optimizations,
     )
     ext_claude_config.max_thinking_tokens = 1048576
     if config.phase_4b_wrapup_at is not None:
@@ -5683,9 +5683,13 @@ def _strip_session_scratch(
         )
 
     def is_droppable(path: str) -> bool:
-        return path not in keep and (
-            _is_strippable(repo, base_head, path) or in_build_tree(path)
-        )
+        if path in keep:
+            return False
+        if _is_strippable(repo, base_head, path):
+            return True
+        # Inside the build tree, drop only paths the base does not track: a
+        # tracked file there can be real content the session changed.
+        return in_build_tree(path) and not git_cat_file_exists(repo, base_head, path)
 
     dropped = [f for f in changed if is_droppable(f)]
     if not dropped:
@@ -6483,12 +6487,13 @@ def _committed_conflict_markers(repo: str, base_head: str) -> list[str]:
 
 
 _FUSED_RESOLUTION_SCOPE = (
-    "One resolution session produced this backport; it self-reviewed. The "
-    "per-chunk resolver, substitution/rename/snap-back post-passes, "
+    "One resolution session produced this backport. The per-chunk resolver, "
+    "substitution/rename/snap-back post-passes, "
     "token/line-provenance/dead-config audits, the evidence-fed verification "
     "agent and Phase 3b's rollback point did not run. Phase 4 build/test, 4.1 "
-    "checks and 4.5 range-diff still apply. The triage-blind review (3a.2) is "
-    "run separately when `blind_review` is enabled."
+    "checks and 4.5 range-diff still apply. In-session self-review (Task E) "
+    "and the triage-blind review (3a.2) depend on `blind_review` and the "
+    "review thresholds; see the `blind_review` gate for what actually ran."
 )
 
 
@@ -6587,7 +6592,11 @@ def _run_fused_resolution(
         report_path=report_path,
         followup_fixes=followup_fixes,
         external_context_section=_external_context_section(config, "resolution"),
-        self_review=not config.blind_review,
+        self_review=(
+            not config.blind_review
+            or config.review_min_conflicts > 0
+            or config.review_min_resolved_hunks > 0
+        ),
     )
     log.info(
         "%s: fused session — resolving %d conflicts in one prompt",
@@ -6728,6 +6737,9 @@ def _run_fused_resolution(
                 f"skipped ({len(conflicted_files)} files / "
                 f"{resolved_hunks} hunks below thresholds)",
             )
+    if config.blind_review:
+        # Post-review guard, in both branches: a review that ran, a review
+        # that was gated off, must both leave a fallback-safe tree.
         if not git_is_ancestor(repo, base_head, "HEAD") or (
             git_rev_parse(repo, "HEAD") == base_head
         ):

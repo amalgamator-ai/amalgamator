@@ -92,8 +92,6 @@ class BugFixConfig:
     # Wall-time tool mode for the LiteLLM loop (patch/edit/batch/run_checks);
     # off keeps requests byte-identical to the control behaviour.
     wall_optimizations: bool = False
-    # Replay a passing test result while the tracked tree is unchanged.
-    cache_test_results: bool = False
     # Deterministic test port when the per-file patch applies cleanly;
     # verbatim ports always take the fast path.
     pre_red_fast_tests: bool = True

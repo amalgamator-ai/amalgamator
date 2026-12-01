@@ -136,10 +136,6 @@ class ClaudeConfig:
     max_wall_seconds: int | None = None
     # Wall-time tool mode (see BugFixConfig.wall_optimizations).
     wall_optimizations: bool = False
-    # Replay a passing test command while the tracked tree is unchanged;
-    # only commands containing one of *test_cache_commands* are eligible.
-    cache_test_results: bool = False
-    test_cache_commands: list[str] | None = None
 
     def __post_init__(self):
         if self.profile:
