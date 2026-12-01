@@ -19,6 +19,7 @@ from auto_bug_fix.run_bug_fix import (
     PipelineEscalation,
     PipelineState,
     PipelineStop,
+    _pipeline_outcome,
     _planned_test_files,
     _resolve_lint_command,
     _run_build_and_test,
@@ -56,6 +57,13 @@ def test_pipeline_escalation_exception():
         raise PipelineEscalation("human intervention required")
     except PipelineEscalation as exc:
         assert "human intervention required" in str(exc)
+
+
+def test_pipeline_outcome_is_snake_case():
+    assert _pipeline_outcome(PipelineStop("already fixed")) == "pipeline_stop"
+    assert (
+        _pipeline_outcome(PipelineEscalation("needs a human")) == "pipeline_escalation"
+    )
 
 
 def test_run_pipeline_freezes_baseline_before_mode_preconditions(

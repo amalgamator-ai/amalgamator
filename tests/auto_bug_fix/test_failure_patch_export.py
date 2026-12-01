@@ -228,6 +228,29 @@ class TestWriteDossierOnFailure:
         with open(path) as f:
             assert "Triage result" in f.read()
 
+        human = os.path.join(tracker._output_dir, "dossier_human.md")
+        assert os.path.exists(human)
+        with open(human) as f:
+            text = f.read()
+        assert "# Bug-Fix Porting Review: CVE-2024-1234" in text
+        assert "`dossier.md`" in text
+        assert "**Patch file:** not recorded" in text
+
+    def test_candidate_link_tracks_exported_patch(self, tmp_path):
+        state = PipelineState()
+        state.dossier = Dossier(issue_id="CVE-2024-1234")
+        tracker = _tracker(tmp_path)
+        patch = os.path.join(tracker._output_dir, "candidate.patch")
+        os.makedirs(tracker._output_dir, exist_ok=True)
+        with open(patch, "w") as f:
+            f.write("diff --git a/foo.c b/foo.c\n")
+
+        _write_dossier_on_failure(state, tracker)
+
+        with open(os.path.join(tracker._output_dir, "dossier_human.md")) as f:
+            text = f.read()
+        assert "[candidate.patch](candidate.patch)" in text
+
     def test_fresh_state_still_writes(self, tmp_path):
         """A state whose phases never ran still produces an (empty) dossier."""
         state = PipelineState()
