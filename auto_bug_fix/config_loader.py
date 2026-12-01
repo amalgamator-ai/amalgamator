@@ -532,6 +532,9 @@ def parse_bug_fix_config(
         cache_test_results=bool(advanced.get("cache_test_results", False)),
         pre_red_fast_tests=bool(advanced.get("pre_red_fast_tests", True)),
         review_min_conflicts=max(0, int(advanced.get("review_min_conflicts", 0) or 0)),
+        review_min_resolved_hunks=max(
+            0, int(advanced.get("review_min_resolved_hunks", 0) or 0)
+        ),
         pre_red_wall_minutes=advanced_int_or(advanced, "pre_red_wall_minutes", 25),
         triage_wall_minutes=advanced_int_or(advanced, "triage_wall_minutes", 25),
         triage_max_iterations=advanced_int_or(advanced, "triage_max_iterations", 80),

@@ -102,10 +102,13 @@ class BugFixConfig:
     # prerequisite discovery still happen in resolution). Verbatim ports (all
     # production paths identical) always take the fast path.
     pre_red_fast_tests: bool = True
-    # 3a.2 blind review runs only when more than this many files conflicted.
-    # 0 (the default) reviews every resolution; a higher value trades the
+    # 3a.2 blind review runs only when more than this many files conflicted
+    # or the resolution changed more than this many hunks in them. File
+    # count alone misses the risky shape: one file carrying the whole port.
+    # 0 (the default) reviews every resolution; higher values trade the
     # independent check for wall time on small, mechanical conflict sets.
     review_min_conflicts: int = 0
+    review_min_resolved_hunks: int = 0
     # Hard per-session wall budgets (minutes) for the LLM phases that can run
     # away. These stop runaway sessions after a wrap-up request; they never
     # shorten a phase that is still making progress. None disables the cap.

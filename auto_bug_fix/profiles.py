@@ -38,8 +38,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "evidence_checks": True,
         "post_resolution_check": True,
         "blind_review": True,
-        # Quality trade-off: review only when the conflict set is large.
+        # Quality trade-off: review only when the conflict set is large —
+        # many files, or one file carrying a substantial adaptation.
         "review_min_conflicts": 5,
+        "review_min_resolved_hunks": 25,
         "cache_test_results": False,
         # Fewer retries; tight session budgets.
         "max_build_test_retries": 3,

@@ -2709,7 +2709,9 @@ def _deterministic_pre_red(
         "reasoning": (
             "Every production path the fix changes is byte-identical on the "
             "target and its test files were ported verbatim from the fix; no "
-            "adaptation or prerequisite port is needed."
+            "adaptation is needed. Prerequisites were not assessed by this "
+            "deterministic lane — the build and verification gates remain "
+            "the backstop for a helper the target may lack."
         ),
         "prerequisites": [],
         "test_files": tests_ported,
@@ -6516,6 +6518,31 @@ def _fused_resolution_unmatched(config: BugFixConfig) -> bool:
     return not _shares_content_with_fix(config)
 
 
+def _resolved_hunk_count(repo: str, base_head: str, files: list[str]) -> int:
+    """Hunks the resolution changed in the conflicted files.
+
+    The review gate cares about the size of the adaptation, not only how
+    many files conflicted: a single-file conflict can carry the whole port.
+    Fails safe — an uncountable diff reports a count above any threshold so
+    the review still runs.
+    """
+    if not files:
+        return 0
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--no-color", base_head, "HEAD", "--", *files],
+            cwd=repo,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return sys.maxsize
+    if result.returncode != 0:
+        return sys.maxsize
+    text = result.stdout.decode("utf-8", errors="replace")
+    return sum(1 for line in text.split("\n") if line.startswith("@@"))
+
+
 def _run_fused_resolution(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -6687,7 +6714,12 @@ def _run_fused_resolution(
                 "gate as a human spot-check, not a fallback.",
                 "Phase 2+3a fused session",
             )
-    if config.blind_review and len(conflicted_files) > config.review_min_conflicts:
+    resolved_hunks = _resolved_hunk_count(repo, base_head, conflicted_files)
+    review_warranted = (
+        len(conflicted_files) > config.review_min_conflicts
+        or resolved_hunks > config.review_min_resolved_hunks
+    )
+    if config.blind_review and review_warranted:
         _run_triage_blind_review(
             config,
             _phase_config(claude_config, config, wall_minutes=config.aux_wall_minutes),
@@ -6697,11 +6729,19 @@ def _run_fused_resolution(
         )
     elif config.blind_review:
         log.info(
-            "Phase 3a.2 — blind review skipped: %d conflict(s) <= "
-            "review_min_conflicts=%d",
+            "Phase 3a.2 — blind review skipped: %d conflict(s) / %d hunk(s) "
+            "<= review_min_conflicts=%d, review_min_resolved_hunks=%d",
             len(conflicted_files),
+            resolved_hunks,
             config.review_min_conflicts,
+            config.review_min_resolved_hunks,
         )
+        if tracker is not None:
+            tracker.record_gate(
+                "blind_review",
+                f"skipped ({len(conflicted_files)} files / "
+                f"{resolved_hunks} hunks below thresholds)",
+            )
         if not git_is_ancestor(repo, base_head, "HEAD") or (
             git_rev_parse(repo, "HEAD") == base_head
         ):

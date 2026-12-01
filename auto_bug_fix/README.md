@@ -139,9 +139,13 @@ values, so a preset can be tried with one change without copying the rest.
 The profile is recorded in the run configuration as `profile` /
 `profile_version` (`quick` and `full` are version 1; `quick/1` and `full/1`
 are accepted spellings). Leaving `advanced.profile` unset keeps the individual
-`advanced` defaults, which is useful for A/B runs. The numeric budgets below
-(`*_wall_minutes`, iteration and wrap-up caps) are internal safety rails: the
-profile sets them, and they only need to be named to reproduce an experiment.
+`advanced` defaults, which is useful for A/B runs. Note that the session budgets
+below apply **with or without a profile** — unset does not mean unlimited. A
+config that never names a budget still gets the defaults in the table
+(`resolution_wall_minutes` 90, `phase_4b_max_iterations` 450, and so on). At
+the boundary the session receives a wrap-up request, finishes after a short
+grace, and the truncation is recorded as an `agent_truncated` gate; the phase
+continues rather than failing.
 
 ### Fused prompt and resolution optimizations
 
@@ -194,9 +198,12 @@ profile sets them, and they only need to be named to reproduce an experiment.
   hunk-for-hunk), committed as `test-port:`, and Phase 1's RED check still
   validates them. Packaging repositories keep the session (the change must go
   through a carrier). Measured on pcre2: 51 s / 75k -> **18 s / 0** model tokens.
-- `review_min_conflicts` (default 0 = review every resolution): Phase 3a.2 runs
-  only when more than this many files conflicted, trading the independent review
-  for wall time on small mechanical conflict sets.
+- `review_min_conflicts` / `review_min_resolved_hunks` (default 0 = review
+  every resolution): Phase 3a.2 runs only when more than this many files
+  conflicted or the resolution changed more than this many hunks in them.
+  File count alone misses the risky shape — one file carrying the whole
+  adaptation — so the hunk count keeps the review on substantial
+  single-file ports. The `quick` profile sets 5 files / 25 hunks.
 - **Wall budgets** — every LLM phase carries a hard session budget:
   `pre_red_wall_minutes` (25), `triage_wall_minutes` (25) with
   `triage_max_iterations` (80), `resolution_wall_minutes` (90),
