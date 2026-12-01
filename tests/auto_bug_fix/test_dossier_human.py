@@ -314,6 +314,23 @@ def test_cli_warns_on_malformed_tracker(tmp_path, capsys):
     assert "| Outcome | **not recorded** |" in output.read_text(encoding="utf-8")
 
 
+def test_cli_warns_on_structurally_invalid_tracker(tmp_path, capsys):
+    from auto_bug_fix import dossier_human
+
+    path = tmp_path / "dossier.md"
+    path.write_text(format_dossier(_dossier()), encoding="utf-8")
+    (tmp_path / "RHEL-1_20260101.json").write_text(
+        json.dumps({"phases": "not-a-list"}), encoding="utf-8"
+    )
+
+    assert dossier_human.main([str(path)]) == 0
+
+    captured = capsys.readouterr()
+    assert "tracker JSON 'phases' is not a list" in captured.err
+    output = tmp_path / "dossier_human.md"
+    assert "| Outcome | **not recorded** |" in output.read_text(encoding="utf-8")
+
+
 def test_large_test_file_list_is_summarized_and_collapsible():
     dossier = Dossier(issue_id="RHEL-9")
     test_files = [f"tests/test_{index}.c" for index in range(250)]

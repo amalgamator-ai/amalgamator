@@ -17,11 +17,23 @@ def _tracker_info(path: Path) -> tuple[str, dict[str, str]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("tracker JSON is not an object")
+    outcome = data.get("outcome", "")
+    if not isinstance(outcome, str):
+        raise ValueError("tracker JSON 'outcome' is not a string")
+    phases = data.get("phases") or []
+    if not isinstance(phases, list):
+        raise ValueError("tracker JSON 'phases' is not a list")
     gates: dict[str, str] = {}
-    for phase in data.get("phases") or []:
-        if isinstance(phase, dict):
-            gates.update(phase.get("gate_decisions") or {})
-    return data.get("outcome", ""), gates
+    for index, phase in enumerate(phases):
+        if not isinstance(phase, dict):
+            raise ValueError(f"tracker JSON phases[{index}] is not an object")
+        decisions = phase.get("gate_decisions") or {}
+        if not isinstance(decisions, dict):
+            raise ValueError(
+                f"tracker JSON phases[{index}].gate_decisions is not an object"
+            )
+        gates.update(decisions)
+    return outcome, gates
 
 
 def main(argv: list[str] | None = None) -> int:
