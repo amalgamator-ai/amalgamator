@@ -2619,6 +2619,10 @@ def _deterministic_pre_red(
     commit = config.source_fix_commit
     if not commit or config.source_fix_commits:
         return None
+    # Without a test command Phase 1 cannot validate RED, so the lane's
+    # "no session needed" claim would rest on nothing.
+    if not (config.test_command or "").strip():
+        return None
     if git_is_ancestor(repo, commit, "HEAD") or _fix_content_applied(
         repo, base_head, commit
     ):
@@ -2667,9 +2671,21 @@ def _deterministic_pre_red(
         _run_git(repo, ["checkout", commit, "--", item.path])
     _run_git(repo, ["add", "--", *[item.path for item in tests]])
     staged = _git_lines(repo, "diff", "--name-only", "--cached")
-    if not staged:
+    intended = {item.path for item in tests}
+    # A pre-existing staged change must not ride along under test-port:.
+    if not staged or not set(staged) <= intended:
+        if staged:
+            log.warning(
+                "Deterministic pre-RED: staged paths outside the fix's tests "
+                "(%s) — running the fused session",
+                ", ".join(set(staged) - intended),
+            )
         return None
-    git_commit(repo, f"test-port: {config.issue_id}")
+    if not _run_git(
+        repo, ["commit", "--no-verify", "-m", f"test-port: {config.issue_id}"]
+    ).success:
+        log.warning("Deterministic pre-RED: test-port commit failed")
+        return None
     changed = set(_git_lines(repo, "diff", "--name-only", base_head, "HEAD"))
     tests_ported = [item.path for item in tests if item.path in changed]
     if not tests_ported:
@@ -2679,7 +2695,9 @@ def _deterministic_pre_red(
         )
         return None
     assessment = {
-        "commit_type": "bug-fix",
+        # "not assessed" keeps the completeness check armed (a bug-fix label
+        # would disable it for a feature port).
+        "commit_type": "not assessed",
         "files_to_skip": [],
         "regeneration_commands": [],
         "lint_commands": [],
@@ -2731,8 +2749,9 @@ def _deterministic_pre_red(
         tracker.record_gate("test_files_ported", str(len(tests_ported)))
         tracker.record_gate("prerequisites_ported", "0")
     log.info(
-        "Phase 0.5: deterministic pre-RED — ported %d test file(s) verbatim, "
+        "Phase 0.5: deterministic pre-RED (%s) — ported %d test file(s), "
         "no session needed",
+        "verbatim" if verbatim else "test patch applied",
         len(tests_ported),
     )
     return assessment
@@ -6760,7 +6779,8 @@ def _run_fused_resolution(
         state.dossier.add(
             "Fused resolution",
             f"{len(conflicted_files)} source conflicts resolved in one session; "
-            "completion, build/test, checks and review ran in-session.",
+            "completion, build/test and checks ran in-session. Review depth "
+            "depends on the blind_review gate (Task E and/or 3a.2).",
             "Phase 2+3a fused session",
         )
         state.dossier.add(

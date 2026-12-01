@@ -58,6 +58,7 @@ def _config(rp, fix, **kwargs):
         source_fix_commit=fix,
         bug_description="test",
         issue_id="TEST-1",
+        test_command="make test",
         **kwargs,
     )
 
@@ -1072,3 +1073,110 @@ def test_strip_session_scratch_drops_a_conventional_build_tree(tmp_path):
         text=True,
     ).stdout.splitlines()
     assert files == ["src.c"]
+
+
+def _lane_repo(tmp_path):
+    """The verbatim-port repo from the ports-identical-tests test."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "base.c").write_text("int x = 1;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    (repo / "base.c").write_text("int x = 2;\n")
+    (repo / "base_test.c").write_text("int t = 0;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    return rp, fix, _sha(rp)
+
+
+def test_deterministic_pre_red_declines_without_a_test_command(tmp_path):
+    """No test command means Phase 1 cannot validate RED: run the session."""
+    rp, fix, head = _lane_repo(tmp_path)
+    config = _config(rp, fix)
+    config.test_command = ""
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    state = _state()
+    state.seed = ["base.c", "base_test.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assert (
+        _deterministic_pre_red(
+            config,
+            state,
+            None,
+            head,
+            str(out / FUSED_PRE_RED_RESULT_FILE),
+            str(out / "report.md"),
+        )
+        is None
+    )
+
+
+def test_deterministic_pre_red_declines_on_foreign_staged_change(tmp_path):
+    """A pre-existing staged change must not ride along under test-port:."""
+    rp, fix, head = _lane_repo(tmp_path)
+    (Path(rp) / "stowaway.c").write_text("int stowaway;\n")
+    _git(rp, "add", "stowaway.c")
+    state = _state()
+    state.seed = ["base.c", "base_test.c"]
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    out = tmp_path / "out"
+    out.mkdir()
+    assert (
+        _deterministic_pre_red(
+            _config(rp, fix),
+            state,
+            None,
+            head,
+            str(out / FUSED_PRE_RED_RESULT_FILE),
+            str(out / "report.md"),
+        )
+        is None
+    )
+    # The stowaway was not committed under the test-port label.
+    import subprocess
+
+    log = subprocess.run(
+        ["git", "log", "--oneline"], cwd=rp, capture_output=True, text=True
+    ).stdout
+    assert "test-port:" not in log
+
+
+def test_deterministic_pre_red_labels_commit_type_not_assessed(tmp_path):
+    """The assessment must not claim a classification the lane did not make."""
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    rp, fix, head = _lane_repo(tmp_path)
+    state = _state()
+    state.seed = ["base.c", "base_test.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assessment = _deterministic_pre_red(
+        _config(rp, fix),
+        state,
+        None,
+        head,
+        str(out / FUSED_PRE_RED_RESULT_FILE),
+        str(out / "report.md"),
+    )
+    assert assessment is not None
+    assert assessment["commit_type"] == "not assessed"

@@ -384,9 +384,26 @@ def _filter_tools(
             s for s in ALL_TOOL_SCHEMAS if s["function"]["name"] in allowed
         ] or list(ALL_TOOL_SCHEMAS)
     if wall_optimizations:
-        filtered = [
-            WALL_BASH_SCHEMA if s["function"]["name"] == "bash" else s for s in filtered
-        ] + list(WALL_TOOL_SCHEMAS)
+        # A wall tool widens an allowlisted capability, it must not grant a
+        # new one: patch/edit need write access, checks/batch need shell.
+        allowed = {s["function"]["name"] for s in filtered}
+        wall = list(WALL_TOOL_SCHEMAS)
+        if "write_file" not in allowed:
+            wall = [
+                s
+                for s in wall
+                if s["function"]["name"] not in ("apply_patch", "edit_file")
+            ]
+        if "bash" not in allowed:
+            wall = [
+                s for s in wall if s["function"]["name"] not in ("run_checks", "batch")
+            ]
+        else:
+            filtered = [
+                WALL_BASH_SCHEMA if s["function"]["name"] == "bash" else s
+                for s in filtered
+            ]
+        filtered = filtered + wall
     return filtered
 
 
@@ -1186,6 +1203,11 @@ def _tool_edit_file(path: str, old_string: str, new_string: str, cwd: str) -> st
         content = resolved.read_bytes()
     except Exception as e:
         return f"Error reading {resolved}: {e}"
+    # read_file normalizes CRLF to LF, so the model's old_string arrives with
+    # LF even for a CRLF file; retry with the file's own convention.
+    if old_bytes not in content and b"\r\n" in content:
+        old_bytes = old_bytes.replace(b"\n", b"\r\n")
+        new_bytes = new_bytes.replace(b"\n", b"\r\n")
     count = content.count(old_bytes)
     if count == 0:
         return (
@@ -1309,7 +1331,12 @@ def _tool_run_checks(
                 code: int | str = proc.returncode
             except subprocess.TimeoutExpired:
                 _kill_process_group(proc)
-                output = f"[timed out after {timeout}s]"
+                try:
+                    out_text, err_text = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    out_text, err_text = "", ""
+                partial = (out_text or "") + ("\n" + err_text if err_text else "")
+                output = partial + f"\n[timed out after {timeout}s]"
                 code = "timeout"
         except Exception as e:  # pragma: no cover - defensive
             output = f"[failed to run: {e}]"

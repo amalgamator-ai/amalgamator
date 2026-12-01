@@ -137,8 +137,11 @@ the run configuration (`quick/1` and `full/1` are accepted spellings).
 | `full` | Every resolution blind-reviewed, three retries, looser budgets. |
 
 Both share the same mechanisms — fused pre-RED/resolution, compact prompts,
-deterministic test port — which are correctness-neutral (RED is still
-reproduced and verified). Leaving `advanced.profile` unset keeps the
+deterministic test port. `quick` is explicitly the speed trade-off: its gated
+review and single retry trade equivalence risk for wall time (measured: one
+`different` verdict the `full` arm did not reproduce). The numeric budget
+keys (`*_wall_minutes`, iteration/wrap-up caps) and the review thresholds are
+profile-set internals; name them only to reproduce an experiment. Leaving `advanced.profile` unset keeps the
 individual `advanced` defaults for A/B runs, but note the session budgets
 apply **with or without a profile**: unset does not mean unlimited. At the
 boundary a session gets a wrap-up request, a short grace, and an

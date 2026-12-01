@@ -395,7 +395,13 @@ async def claude_run(
     assert claude_config.cwd is not None, "claude_config must have CWD set"
     ignored = [
         name
-        for name in ("wrapup_at", "idle_turns", "context_prune_tokens")
+        for name in (
+            "wrapup_at",
+            "idle_turns",
+            "context_prune_tokens",
+            "max_wall_seconds",
+            "wall_optimizations",
+        )
         if getattr(claude_config, name, None)
     ]
     if ignored:

@@ -142,3 +142,46 @@ def test_batch_respects_the_session_allowlist(tmp_path) -> None:
     assert "unknown tool 'bash'" in out
     assert "unknown tool 'read_file'" not in out
     assert not (tmp_path / "x.txt").exists()
+
+
+def test_filter_tools_does_not_widen_a_read_only_allowlist() -> None:
+    """Wall tools extend an allowlisted capability, never grant a new one."""
+    from common.agent_runner import _filter_tools
+
+    tools = _filter_tools(["Read"], wall_optimizations=True)
+    names = {t["function"]["name"] for t in tools}
+    assert "read_file" in names
+    assert "write_file" not in names
+    assert "apply_patch" not in names
+    assert "edit_file" not in names
+    assert "bash" not in names
+    assert "run_checks" not in names
+    assert "batch" not in names
+
+    # With write+shell allowlisted, the wall tools appear.
+    tools = _filter_tools(["Read", "Write", "Bash"], wall_optimizations=True)
+    names = {t["function"]["name"] for t in tools}
+    assert {"apply_patch", "edit_file", "run_checks", "batch"} <= names
+
+
+def test_edit_file_handles_cRLF_files(tmp_path) -> None:
+    """read_file normalizes CRLF; edit_file must still match the CRLF bytes."""
+    from common.agent_runner import _tool_edit_file
+
+    target = tmp_path / "win.c"
+    target.write_bytes(b"int a = 1;\r\nint b = 2;\r\n")
+    out = _tool_edit_file("win.c", "int b = 2;\n", "int b = 3;\n", str(tmp_path))
+    assert out.startswith("Edited")
+    assert target.read_bytes() == b"int a = 1;\r\nint b = 3;\r\n"
+
+
+def test_run_checks_timeout_reports_partial_output(tmp_path) -> None:
+    from common.agent_runner import _tool_run_checks
+
+    out = _tool_run_checks(
+        ["echo partial; sleep 30"],
+        str(tmp_path),
+        timeout=2,
+    )
+    assert "timed out after 2s" in out
+    assert "partial" in out
