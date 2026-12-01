@@ -2228,10 +2228,10 @@ def _changed_paths(repo: str, commit: str) -> list[tuple[str, str, str]]:
 
 
 def _repo_build_rel(repo: str, build_dir: str | None) -> str:
-    """Repo-relative build directory, or "" when it is not a strict subdir.
+    """Repo-relative build dir ("" when not a strict subdir).
 
-    ``config.build_dir`` is often relative ("build", "."), so it must be
-    resolved against the repository, never the pipeline process's CWD.
+    ``build_dir`` is often relative ("build", "."), so resolve it against the
+    repository, never the process CWD.
     """
     repo_real = os.path.realpath(repo)
     target = build_dir or repo_real
@@ -2244,12 +2244,10 @@ def _repo_build_rel(repo: str, build_dir: str | None) -> str:
 
 
 def _stage_session_leftovers(config: BugFixConfig) -> None:
-    """Stage the session's leftovers without its in-repo build tree.
+    """Stage the session's leftovers, excluding its in-repo build tree.
 
-    A session that runs the project's build leaves thousands of artifacts
-    under the build directory. Staging them into the leftovers commit bloats
-    it (glibc: 16,364 paths) and forces a later strip; the artifacts are not
-    part of the port either way.
+    Build artifacts are not part of the port; staging them bloats the
+    leftovers commit (glibc: 16,364 paths) and forces a later strip.
     """
     repo = config.repo_path
     rel = _repo_build_rel(repo, config.build_dir)
@@ -2262,17 +2260,13 @@ def _stage_session_leftovers(config: BugFixConfig) -> None:
 def _salvage_pre_red_leftovers(
     config: BugFixConfig, base_head: str, leftovers: list[str]
 ) -> bool:
-    """Drop unclaimed paths from the pipeline's leftovers commit.
+    """Drop unclaimed paths from the leftovers commit instead of the session.
 
-    A session that runs the project's build can commit files the build created
-    (generated makefiles, version stamps). The validator treats those as
-    unclaimed production changes and would discard the whole session; the
-    legacy fallback then re-runs triage, prerequisite porting and the test port
-    (measured on glibc: 1,871 s and 5.8 M tokens). Rewinding only that one
-    commit and restoring those paths to *base_head* keeps whatever the session
-    legitimately ported. Returns False when the leftovers commit is not the
-    current HEAD, so an unclaimed path inside an earlier session commit still
-    takes the conservative fallback.
+    Build output committed by a session reads as an unclaimed production
+    change and would discard the whole session to the legacy fallback (glibc:
+    1,871 s / 5.8 M tokens). Rewinding only that commit and restoring the
+    paths to *base_head* keeps the legitimate port. False when the leftovers
+    commit is not HEAD, so earlier session commits still fall back.
     """
     repo = config.repo_path
     head_subject = _git_lines(repo, "log", "-1", "--format=%s")
@@ -2621,14 +2615,12 @@ def _deterministic_pre_red(
     result_path: str,
     report_path: str,
 ) -> dict | None:
-    """Port identical test files verbatim and skip the LLM pre-RED session.
+    """Port the fix's test files verbatim, skipping the LLM pre-RED session.
 
-    The fused session exists to plan the port and adapt the tests. When every
-    production path the fix changes is byte-identical on the target (its hunks
-    apply as written) and the test files are either identical or added by the
-    fix, there is nothing to plan and nothing to adapt: checking the test files
-    out from the fix commit is the exact port, and Phase 1's RED check still
-    validates it. Returns the assessment, or None so the session runs.
+    When every production path the fix changes is byte-identical on the target
+    and the tests are identical or added by the fix, there is nothing to plan
+    or adapt; Phase 1's RED check still validates the port. Returns the
+    assessment, or None so the session runs.
     """
     repo = config.repo_path
     commit = config.source_fix_commit
@@ -2638,8 +2630,7 @@ def _deterministic_pre_red(
         repo, base_head, commit
     ):
         return None
-    # Packaging repositories deliver the change through a carrier (a patch plus
-    # the spec that applies it); the session owns that plumbing.
+    # Packaging carriers need the session's plumbing.
     if _repo_has_packaging(repo, "HEAD"):
         return None
     states = _path_states(repo, config.target_branch, commit)
@@ -2656,18 +2647,15 @@ def _deterministic_pre_red(
     others = [item for item in states if item not in tests]
     if not tests:
         return None
-    # A modified test must apply to the target as written; one the fix adds is
-    # absent here. Production paths do not need to be identical: adapting them
-    # is resolution's job. When they all are identical this is a pure verbatim
-    # port; otherwise the test patch is checked onto the target first.
+    # Modified tests must apply as written; production paths are resolution's
+    # job. Verbatim means all production paths are already identical.
     verbatim = all(item.state == "same" for item in others)
     if not verbatim and not config.pre_red_fast_tests:
         return None
     ported_by_patch: list[str] = []
     for item in tests:
         if item.state == "absent" and item.status[0] in "RC":
-            # A rename with target-side bytes is not a verbatim port.
-            return None
+            return None  # rename with target-side bytes: not verbatim
         if item.state == "same" or (item.status == "A" and item.state == "absent"):
             continue
         if verbatim:
@@ -5153,11 +5141,10 @@ def _named_paths(repo_path: str, *args: str) -> str:
 
 
 def _overview_stat(repo_path: str, *rev: str) -> str:
-    """``git diff --stat`` for the prompt.
+    """``git diff --stat`` for the prompt, uncapped on purpose.
 
-    Kept complete on purpose: an ablation measured that capping it (and the
-    explicit path list) made the agents spend extra turns re-fetching the
-    names it had removed, which cost more than the omitted lines.
+    Capping it (and the path list) made agents re-fetch the removed names,
+    costing more turns than the saved lines (measured).
     """
     lines = [
         line.strip()
@@ -5285,9 +5272,8 @@ def phase_4b_run_and_fix(
     extra_verification = list(extra_verification or [])
     dossier_text = format_dossier(state.dossier) if state.dossier else ""
 
-    # 4b is a long build/fix loop: the full dossier belongs on disk, not in
-    # every turn. Keep the prompt bounded to the state and evidence a fixer
-    # needs, and leave a pointer to the complete document.
+    # The full dossier belongs on disk; the prompt carries a bounded brief
+    # plus a pointer to it.
     dossier_path = None
     if tracker and dossier_text:
         dossier_path = os.path.join(tracker.output_dir, "phase_4b_dossier.md")

@@ -1057,11 +1057,8 @@ def _tool_write_file(path: str, content: str, cwd: str) -> str:
 def _tool_bash(
     command: str, cwd: str, timeout: int = DEFAULT_BASH_TIMEOUT, max_chars: int = 30_000
 ) -> str:
-    # Run in its own session so a timeout can kill the whole process group.
-    # A command that leaves a server running in the background (e.g.
-    # ``./server & sleep 2; ./client ping``) would otherwise keep the
-    # inherited stdout/stderr pipes open: subprocess.run() would kill only the
-    # shell and then block forever reading them.
+    # Own session/process group so a timeout kills background children too;
+    # otherwise an orphaned server keeps the pipes open and blocks the read.
     try:
         proc = subprocess.Popen(
             command,

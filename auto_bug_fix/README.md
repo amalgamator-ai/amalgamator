@@ -127,25 +127,22 @@ fallback.
 
 ### Behaviour profiles
 
-`advanced.profile` selects a named preset for the mechanism and budget knobs
-described in this section. Explicit `advanced` keys override individual
-values, so a preset can be tried with one change without copying the rest.
+`advanced.profile` selects a named preset; explicit `advanced` keys override
+individual values. The resolved `profile` / `profile_version` is recorded in
+the run configuration (`quick/1` and `full/1` are accepted spellings).
 
 | profile | behaviour |
 | --- | --- |
-| `quick` | Fused pre-RED and resolution with compact prompts, deterministic test port, tight session budgets, one resolution retry; the blind review runs only for conflict sets larger than five files. |
-| `full` | The same mechanisms (they are correctness-neutral — RED is still reproduced and verified), but every resolution is blind-reviewed, resolution gets up to three retries and the session budgets are looser. |
+| `quick` | Tight budgets, one resolution retry; the blind review runs only above 5 conflicted files or 25 resolved hunks. |
+| `full` | Every resolution blind-reviewed, three retries, looser budgets. |
 
-The profile is recorded in the run configuration as `profile` /
-`profile_version` (`quick` and `full` are version 1; `quick/1` and `full/1`
-are accepted spellings). Leaving `advanced.profile` unset keeps the individual
-`advanced` defaults, which is useful for A/B runs. Note that the session budgets
-below apply **with or without a profile** — unset does not mean unlimited. A
-config that never names a budget still gets the defaults in the table
-(`resolution_wall_minutes` 90, `phase_4b_max_iterations` 450, and so on). At
-the boundary the session receives a wrap-up request, finishes after a short
-grace, and the truncation is recorded as an `agent_truncated` gate; the phase
-continues rather than failing.
+Both share the same mechanisms — fused pre-RED/resolution, compact prompts,
+deterministic test port — which are correctness-neutral (RED is still
+reproduced and verified). Leaving `advanced.profile` unset keeps the
+individual `advanced` defaults for A/B runs, but note the session budgets
+apply **with or without a profile**: unset does not mean unlimited. At the
+boundary a session gets a wrap-up request, a short grace, and an
+`agent_truncated` gate; the phase continues rather than failing.
 
 ### Fused prompt and resolution optimizations
 
