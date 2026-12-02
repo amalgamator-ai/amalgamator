@@ -2678,7 +2678,10 @@ def _deterministic_pre_red(
     ported_by_patch: list[str] = []
     for item in tests:
         if item.state == "absent" and item.status[0] in "RC":
-            return None  # rename with target-side bytes: not verbatim
+            # A rename with target-side bytes is not a verbatim port; an
+            # earlier iteration may already have applied a patch.
+            rollback_lane()
+            return None
         if item.state == "same" or (item.status == "A" and item.state == "absent"):
             continue
         if verbatim:
@@ -2696,8 +2699,14 @@ def _deterministic_pre_red(
     for item in tests:
         if item.path in set(ported_by_patch):
             continue
-        _run_git(repo, ["checkout", commit, "--", item.path])
-    _run_git(repo, ["add", "--", *[item.path for item in tests]])
+        if not _run_git(repo, ["checkout", commit, "--", item.path]).success:
+            log.warning("Deterministic pre-RED: checkout of %s failed", item.path)
+            rollback_lane()
+            return None
+    if not _run_git(repo, ["add", "--", *[item.path for item in tests]]).success:
+        log.warning("Deterministic pre-RED: staging the test port failed")
+        rollback_lane()
+        return None
     staged = _git_lines(repo, "diff", "--name-only", "--cached")
     intended = {item.path for item in tests}
     # A pre-existing staged change must not ride along under test-port:.

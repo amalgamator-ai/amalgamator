@@ -1268,3 +1268,75 @@ def test_deterministic_pre_red_declines_and_rolls_back_a_partial_patch(tmp_path)
     ).stdout.split()
     assert staged == []
     assert _sha(rp) == head
+
+
+def test_deterministic_pre_red_rolls_back_on_a_rename_decline(tmp_path):
+    """A mid-loop rename decline must restore an already-applied patch.
+
+    The first test's patch applies; the second path is a rename with
+    target-side bytes, which declines — after mutations began.
+    """
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "prod.c").write_text("int p = 1;\n")
+    (repo / "t1.c").write_text("int a = 1;\nint b = 2;\n")
+    (repo / "old.c").write_text("int old = 1;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    # Fix: production change, a test change, and a rename of old.c -> new.c.
+    (repo / "prod.c").write_text("int p = 2;\n")
+    (repo / "t1.c").write_text("int a = 11;\nint b = 2;\n")
+    (repo / "new.c").write_text("int old = 1;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "rm", "-q", "old.c")
+    _git(rp, "commit", "-m", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    # Diverged target: production (not verbatim), t1 appliable, and the
+    # rename's new path already exists on the target with different bytes.
+    (repo / "prod.c").write_text("int p = 99;\n")
+    (repo / "t1.c").write_text("int a = 1;\nint b = 22;\n")
+    (repo / "new.c").write_text("int target-side = 1;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "target divergence")
+    head = _sha(rp)
+
+    config = _config(rp, fix)
+    state = _state()
+    state.seed = ["prod.c", "t1.c", "new.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assert (
+        _deterministic_pre_red(
+            config,
+            state,
+            None,
+            head,
+            str(out / FUSED_PRE_RED_RESULT_FILE),
+            str(out / "report.md"),
+        )
+        is None
+    )
+    # Transactional: the applied t1 patch and the index are restored.
+    assert (repo / "t1.c").read_text() == "int a = 1;\nint b = 22;\n"
+    import subprocess
+
+    staged = subprocess.run(
+        ["git", "diff", "--name-only", "--cached"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert staged == []
+    assert _sha(rp) == head
