@@ -2649,6 +2649,32 @@ def _deterministic_pre_red(
     verbatim = all(item.state == "same" for item in others)
     if not verbatim and not config.pre_red_fast_tests:
         return None
+    # From here the lane mutates the worktree and index; every decline must
+    # leave the tree exactly as it found it, or the fused session starts on
+    # a dirty tree. Snapshot what the touched paths and the staged set look
+    # like and restore them on the way out.
+    staged_patch = _run_git(repo, ["diff", "--cached", "--binary"]).stdout
+    saved_worktree: dict[str, bytes | None] = {}
+    for item in tests:
+        p = os.path.join(repo, item.path)
+        saved_worktree[item.path] = Path(p).read_bytes() if os.path.isfile(p) else None
+
+    def rollback_lane() -> None:
+        if git_rev_parse(repo, "HEAD") != base_head:
+            _run_git(repo, ["reset", "-q", "--mixed", base_head])
+        else:
+            _run_git(repo, ["reset", "-q"])
+        for path, blob in saved_worktree.items():
+            fp = Path(os.path.join(repo, path))
+            if blob is None:
+                if fp.is_file():
+                    fp.unlink()
+                _run_git(repo, ["rm", "-q", "--cached", "--ignore-unmatch", "--", path])
+            else:
+                fp.write_bytes(blob)
+        if staged_patch.strip():
+            _run_git(repo, ["apply", "--cached", "--binary", "-"], input=staged_patch)
+
     ported_by_patch: list[str] = []
     for item in tests:
         if item.state == "absent" and item.status[0] in "RC":
@@ -2660,9 +2686,11 @@ def _deterministic_pre_red(
         patch = _run_git(repo, ["diff", f"{commit}^1", commit, "--", item.path]).stdout
         check = _run_git(repo, ["apply", "--check", "-"], input=patch)
         if not check.success:
+            rollback_lane()
             return None
         applied = _run_git(repo, ["apply", "-"], input=patch)
         if not applied.success:
+            rollback_lane()
             return None
         ported_by_patch.append(item.path)
     for item in tests:
@@ -2680,11 +2708,13 @@ def _deterministic_pre_red(
                 "(%s) — running the fused session",
                 ", ".join(set(staged) - intended),
             )
+        rollback_lane()
         return None
     if not _run_git(
         repo, ["commit", "--no-verify", "-m", f"test-port: {config.issue_id}"]
     ).success:
         log.warning("Deterministic pre-RED: test-port commit failed")
+        rollback_lane()
         return None
     changed = set(_git_lines(repo, "diff", "--name-only", base_head, "HEAD"))
     tests_ported = [item.path for item in tests if item.path in changed]
@@ -2693,11 +2723,15 @@ def _deterministic_pre_red(
             "Deterministic pre-RED: test checkout produced no committed change "
             "— running the fused session"
         )
+        rollback_lane()
         return None
     assessment = {
-        # "not assessed" keeps the completeness check armed (a bug-fix label
-        # would disable it for a feature port).
-        "commit_type": "not assessed",
+        # The lane exists to port a fix's regression tests, so bug-fix is the
+        # correct classification for Phase 1's RED logic: a ported test that
+        # passes on the unmodified target must reach Phase 1.5 triage, not be
+        # waved through as "feature/refactor, RED not applicable". The
+        # completeness check is unaffected either way: files_to_skip is empty.
+        "commit_type": "bug-fix",
         "files_to_skip": [],
         "regeneration_commands": [],
         "lint_commands": [],

@@ -1156,10 +1156,21 @@ def test_deterministic_pre_red_declines_on_foreign_staged_change(tmp_path):
         ["git", "log", "--oneline"], cwd=rp, capture_output=True, text=True
     ).stdout
     assert "test-port:" not in log
+    # The decline is transactional: the pre-existing staged set is intact
+    # and the lane's test-port staging left nothing behind.
+    staged = subprocess.run(
+        ["git", "diff", "--name-only", "--cached"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert staged == ["stowaway.c"]
+    assert not (Path(rp) / "base_test.c").exists()
 
 
-def test_deterministic_pre_red_labels_commit_type_not_assessed(tmp_path):
-    """The assessment must not claim a classification the lane did not make."""
+def test_deterministic_pre_red_labels_commit_type_bug_fix(tmp_path):
+    """The lane ports regression tests, so Phase 1 must treat the port as a
+    bug fix: a passing RED check defers to Phase 1.5, it is not waived."""
     from auto_bug_fix.run_bug_fix import (
         FUSED_PRE_RED_RESULT_FILE,
         _deterministic_pre_red,
@@ -1179,4 +1190,81 @@ def test_deterministic_pre_red_labels_commit_type_not_assessed(tmp_path):
         str(out / "report.md"),
     )
     assert assessment is not None
-    assert assessment["commit_type"] == "not assessed"
+    assert assessment["commit_type"] == "bug-fix"
+    # The classification must reach Phase 1's RED deferral: a ported test
+    # that passes on the target sets red_passed_output for Phase 1.5.
+    from auto_bug_fix.run_bug_fix import _BUGFIX_TYPES
+
+    assert assessment["commit_type"].lower() in _BUGFIX_TYPES
+
+
+def test_deterministic_pre_red_declines_and_rolls_back_a_partial_patch(tmp_path):
+    """A mid-loop patch failure must leave the tree exactly as it was.
+
+    The first test patch applies, the second does not; the lane declines and
+    must restore the already-applied file and the index.
+    """
+    from auto_bug_fix.run_bug_fix import (
+        FUSED_PRE_RED_RESULT_FILE,
+        _deterministic_pre_red,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    rp = str(repo)
+    _git(rp, "init", "-b", "main")
+    _git(rp, "config", "user.name", "t")
+    _git(rp, "config", "user.email", "t@t")
+    (repo / "prod.c").write_text("int p = 1;\n")
+    (repo / "t1.c").write_text("int a = 1;\nint b = 2;\n")
+    (repo / "t2.c").write_text("int x = 1;\nint y = 2;\n")
+    _git(rp, "add", ".")
+    _git(rp, "commit", "-m", "base")
+    base = _sha(rp)
+    _git(rp, "branch", "target", base)
+    # Fix: production change plus two test changes.
+    (repo / "prod.c").write_text("int p = 2;\n")
+    (repo / "t1.c").write_text("int a = 11;\nint b = 2;\n")
+    (repo / "t2.c").write_text("int x = 11;\nint y = 2;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "fix")
+    fix = _sha(rp)
+    _git(rp, "checkout", "-q", "target")
+    # Diverged target: production (so not verbatim), t1 still appliable,
+    # t2 with its context line removed so the patch cannot apply.
+    (repo / "prod.c").write_text("int p = 99;\n")
+    (repo / "t1.c").write_text("int a = 1;\nint b = 22;\n")
+    (repo / "t2.c").write_text("int x = 1;\n")
+    _git(rp, "add", "-A")
+    _git(rp, "commit", "-m", "target divergence")
+    head = _sha(rp)
+
+    config = _config(rp, fix)
+    state = _state()
+    state.seed = ["prod.c", "t1.c", "t2.c"]
+    out = tmp_path / "out"
+    out.mkdir()
+    assert (
+        _deterministic_pre_red(
+            config,
+            state,
+            None,
+            head,
+            str(out / FUSED_PRE_RED_RESULT_FILE),
+            str(out / "report.md"),
+        )
+        is None
+    )
+    # Transactional: both test files and the index are back to the target.
+    assert (repo / "t1.c").read_text() == "int a = 1;\nint b = 22;\n"
+    assert (repo / "t2.c").read_text() == "int x = 1;\n"
+    import subprocess
+
+    staged = subprocess.run(
+        ["git", "diff", "--name-only", "--cached"],
+        cwd=rp,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert staged == []
+    assert _sha(rp) == head
