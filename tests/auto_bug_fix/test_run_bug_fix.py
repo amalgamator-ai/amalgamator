@@ -789,6 +789,41 @@ def test_red_triage_integration_not_vulnerable_raises_stop(
     assert state.red_passed_output == "all tests passed"
 
 
+@patch("auto_bug_fix.run_bug_fix.capture_output")
+@patch("auto_bug_fix.run_bug_fix.claude_run")
+def test_lane_commit_type_keeps_red_triage_armed(mock_claude, mock_capture, tmp_path):
+    """A passing RED under the deterministic lane must defer to Phase 1.5.
+
+    The lane writes commit_type "bug-fix" precisely so is_bugfix stays true;
+    an "not assessed" style value would wave the passing test through as
+    "feature/refactor, RED not applicable" and skip the triage.
+    """
+    from auto_bug_fix.run_bug_fix import phase_1_baseline_and_red
+
+    _git_4b(tmp_path, "init", "-b", "main")
+    _git_4b(tmp_path, "config", "user.name", "t")
+    _git_4b(tmp_path, "config", "user.email", "t@t")
+    (tmp_path / "src.c").write_text("int a = 1;\n")
+    _git_4b(tmp_path, "add", ".")
+    _git_4b(tmp_path, "commit", "-m", "base")
+
+    config = _make_config(
+        repo_path=str(tmp_path),
+        build_dir=str(tmp_path),
+        test_command="pytest tests/",
+        build_command="",
+    )
+    state = PipelineState()
+    state.ported_test_files = ["tests/test_x.py"]
+    # Exactly what the deterministic lane writes.
+    state.triage_assessment = {"commit_type": "bug-fix"}
+
+    mock_capture.return_value = (0, "all tests passed")
+
+    phase_1_baseline_and_red(config, _make_claude_config(), state)
+    assert state.red_passed_output == "all tests passed"
+
+
 @patch("auto_bug_fix.run_bug_fix.cleanup_worktree")
 @patch("auto_bug_fix.run_bug_fix.create_fresh_worktree")
 @patch("auto_bug_fix.run_bug_fix.run_pipeline")
@@ -2683,3 +2718,25 @@ def test_glibc_bug_prefixed_tests_are_recognised():
     path = "stdlib/bug-1234.c"
     assert identify_test_files([path]) == [path]
     assert _is_test_only_path(path) is True
+
+
+def test_phase_4b_prompt_names_absolute_result_paths(tmp_path):
+    """The fixer must not guess where its result files go.
+
+    A session that wrote `run_and_fix_success.txt` next to (not inside) the
+    output directory left the pipeline without a verdict and escalated a run
+    that had actually passed its build and tests.
+    """
+    from auto_bug_fix.phase_4b import gen_RunAndFixPrompt
+
+    prompt = gen_RunAndFixPrompt(
+        context="ctx",
+        build_command="make",
+        test_command="make test",
+        build_dir="/repo",
+        max_build_test_retries=5,
+        output_dir=str(tmp_path),
+    ).prompt()
+    assert str(tmp_path / "run_and_fix_success.txt") in prompt
+    assert str(tmp_path / "run_and_fix_failure.txt") in prompt
+    assert "<output_dir>/run_and_fix" not in prompt

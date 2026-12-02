@@ -131,6 +131,11 @@ class ClaudeConfig:
     wrapup_message: str = ""
     # Wrap up when the repository tree has been unchanged for this many turns.
     idle_turns: int | None = None
+    # Wall-clock ceiling for one LiteLLM session (seconds); None = unbounded.
+    # A bounded session gets a wrap-up request, then a short grace.
+    max_wall_seconds: int | None = None
+    # Wall-time tool mode (see BugFixConfig.wall_optimizations).
+    wall_optimizations: bool = False
 
     def __post_init__(self):
         if self.profile:
@@ -390,7 +395,13 @@ async def claude_run(
     assert claude_config.cwd is not None, "claude_config must have CWD set"
     ignored = [
         name
-        for name in ("wrapup_at", "idle_turns", "context_prune_tokens")
+        for name in (
+            "wrapup_at",
+            "idle_turns",
+            "context_prune_tokens",
+            "max_wall_seconds",
+            "wall_optimizations",
+        )
         if getattr(claude_config, name, None)
     ]
     if ignored:

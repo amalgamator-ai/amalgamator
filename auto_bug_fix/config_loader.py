@@ -25,6 +25,7 @@ from auto_bug_fix.bug_fix_config import (
     BugFixConfig,
 )
 from auto_bug_fix.claude_utils import BugFixClaudeConfig, ClaudeConfig
+from auto_bug_fix.profiles import ProfileError, apply_profile
 from common.model_registry import ModelProfile, ModelRegistry, build_legacy_profile
 from common.model_registry import resolve_api_key as _resolve_api_key
 
@@ -124,6 +125,23 @@ def advanced_str(advanced: dict[str, Any], key: str, default: str) -> str:
 
 
 _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _resolve_optional_effort(advanced: dict[str, Any], key: str) -> str:
+    """Read an optional effort override; ``inherit``/absent means run effort."""
+    raw = advanced.get(key)
+    if raw is None:
+        return ""
+    value = raw.strip() if isinstance(raw, str) else ""
+    if value in ("", "inherit"):
+        return ""
+    if value not in _EFFORT_LEVELS:
+        raise ConfigError(
+            f"advanced.{key} must be one of "
+            + ", ".join((*_EFFORT_LEVELS, "inherit"))
+            + f" (got {raw!r})"
+        )
+    return value
 
 
 def _resolve_triage_effort(advanced: dict[str, Any]) -> str:
@@ -418,6 +436,12 @@ def parse_bug_fix_config(
     advanced = config.get("advanced", {})
     if not isinstance(advanced, dict):
         advanced = {}
+    try:
+        profile_name, profile_version, advanced = apply_profile(advanced)
+    except ProfileError as exc:
+        raise ConfigError(str(exc)) from exc
+    if profile_name:
+        log.info("Behaviour profile: %s/%d", profile_name, profile_version)
 
     # Timeout is specified in minutes in the YAML; 0/unset/negative = no limit.
     timeout_minutes = advanced.get("timeout_minutes")
@@ -468,6 +492,7 @@ def parse_bug_fix_config(
     _, phase_4b_profile = profiles or resolve_pipeline_profiles(config, registry)
 
     triage_effort = _resolve_triage_effort(advanced)
+    resolution_effort = _resolve_optional_effort(advanced, "resolution_effort")
 
     bug_fix_config = BugFixConfig(
         repo_path=repo_path,
@@ -498,9 +523,30 @@ def parse_bug_fix_config(
         evidence_checks=bool(advanced.get("evidence_checks", True)),
         post_resolution_check=bool(advanced.get("post_resolution_check", True)),
         blind_review=bool(advanced.get("blind_review", True)),
+        profile=profile_name,
+        profile_version=profile_version,
         fused_resolution=bool(advanced.get("fused_resolution", False)),
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),
+        wall_optimizations=bool(advanced.get("wall_optimizations", False)),
+        pre_red_fast_tests=bool(advanced.get("pre_red_fast_tests", True)),
+        review_min_conflicts=max(0, int(advanced.get("review_min_conflicts", 0) or 0)),
+        review_min_resolved_hunks=max(
+            0, int(advanced.get("review_min_resolved_hunks", 0) or 0)
+        ),
+        pre_red_wall_minutes=advanced_int_or(advanced, "pre_red_wall_minutes", 25),
+        triage_wall_minutes=advanced_int_or(advanced, "triage_wall_minutes", 25),
+        triage_max_iterations=advanced_int_or(advanced, "triage_max_iterations", 80),
+        resolution_wall_minutes=advanced_int_or(
+            advanced, "resolution_wall_minutes", 90
+        ),
+        review_wall_minutes=advanced_int_or(advanced, "review_wall_minutes", 20),
+        phase_4b_wall_minutes=advanced_int_or(advanced, "phase_4b_wall_minutes", 90),
+        aux_wall_minutes=advanced_int_or(advanced, "aux_wall_minutes", 25),
+        phase_4b_max_iterations=advanced_int_or(
+            advanced, "phase_4b_max_iterations", 450
+        ),
+        phase_4b_wrapup_at=advanced_int_or(advanced, "phase_4b_wrapup_at", 400),
         tool_read_cap=advanced_int(advanced, "tool_read_cap"),
         tool_bash_cap=advanced_int(advanced, "tool_bash_cap"),
         context_prune_tokens=advanced_int(advanced, "context_prune_tokens"),
@@ -530,6 +576,7 @@ def parse_bug_fix_config(
             advanced.get("batch_conflicting_commits", False)
         ),
         triage_effort=triage_effort,
+        resolution_effort=resolution_effort,
         phase_4b_model=phase_4b_profile.model,
         phase_4b_profile=phase_4b_profile,
         fix_patch=fix_patch,

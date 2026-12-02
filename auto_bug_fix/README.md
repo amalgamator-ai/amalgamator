@@ -125,6 +125,28 @@ just to remove them. Pre-RED and resolution record `pre_red_carrier` /
 `resolution_carrier`, and an unparsable carrier is an advisory warning, not a
 fallback.
 
+### Behaviour profiles
+
+`advanced.profile` selects a named preset; explicit `advanced` keys override
+individual values. The resolved `profile` / `profile_version` is recorded in
+the run configuration (`quick/1` and `full/1` are accepted spellings).
+
+| profile | behaviour |
+| --- | --- |
+| `quick` | Tight budgets, one resolution retry; the blind review runs only above 5 conflicted files or 25 resolved hunks. |
+| `full` | Every resolution blind-reviewed, three retries, looser budgets. |
+
+Both share the same mechanisms — fused pre-RED/resolution, compact prompts,
+deterministic test port. `quick` is explicitly the speed trade-off: its gated
+review and single retry trade equivalence risk for wall time (measured: one
+`different` verdict the `full` arm did not reproduce). The numeric budget
+keys (`*_wall_minutes`, iteration/wrap-up caps) and the review thresholds are
+profile-set internals; name them only to reproduce an experiment. Leaving `advanced.profile` unset keeps the
+individual `advanced` defaults for A/B runs, but note the session budgets
+apply **with or without a profile**: unset does not mean unlimited. At the
+boundary a session gets a wrap-up request, a short grace, and an
+`agent_truncated` gate; the phase continues rather than failing.
+
 ### Fused prompt and resolution optimizations
 
 - `fused_compact_prompts: true` — fused prompts use the fix's `--stat` and file
@@ -147,6 +169,32 @@ fallback.
   was clean), needed 9–23 turns when it found nothing, and 34 turns on the one
   case where it corrected the port. The review always carries a stat overview
   of the fix and the applied diff rather than the full text.
+
+- `wall_optimizations: true` — request-side tool mode for the bounded
+  single-purpose sessions (4b and the aux phases; LiteLLM loop only): adds
+  `apply_patch`, `edit_file`, `batch` and `run_checks` (compact exit code,
+  error lines, log tail and log path outside the repo), and collapses a
+  byte-identical repeated tool result to an "unchanged" marker. It is not
+  offered during resolution: a measured A/B raised containerd's resolution from
+  203 s / 0.97 M tokens (39 turns) to 297–327 s / 1.6–2.0 M (60 turns).
+- `resolution_effort` — optional reasoning effort for the fused resolver and
+  its per-chunk retries (`inherit` or absent keeps `claude.effort`). Resolution
+  is the dominant phase in the expensive cases, so its effort is the largest
+  wall lever; the profile's `params.reasoning_effort` is rewritten only when
+  the profile already declares it (same rule as triage). The fused prompt omits
+  its Task E self-review only when 3a.2 cannot be gated off (thresholds at
+  0): that agent
+  performs the same independent pass with fresh context (measured on runc:
+  1,673 s / 22.6 M -> 1,441 s / 17.2 M, verdict unchanged).
+
+- **Pre-RED leftovers.** A session that runs the project's build can leave
+  artifacts in the pipeline's leftovers commit. That commit now excludes
+  `config.build_dir`, and if unclaimed paths still reach it the pipeline rewinds
+  that one commit, restores/removes those paths in two batched git calls and
+  re-validates, instead of discarding the whole session and paying the legacy
+  fallback (measured on glibc: 1,871 s / 5.8 M). Test-runner entry points
+  (`runtest*`, `run-test*`, `run_test*`) count as test paths, so a test-port
+  commit may carry them (PHP's run-tests.php).
 
 ### Build output at commit boundaries
 

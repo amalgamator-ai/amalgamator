@@ -86,6 +86,11 @@ def _phase_config(
     thinking: dict | None = None,
     effort: str | None = None,
     profile: ModelProfile | None = None,
+    wall_minutes: int | None = None,
+    max_iterations: int | None = None,
+    wrapup_at: int | None = None,
+    idle_turns: int | None = None,
+    wall_optimizations: bool | None = None,
 ) -> BugFixClaudeConfig:
     """Create a per-phase ClaudeConfig that inherits transport settings.
 
@@ -93,7 +98,8 @@ def _phase_config(
     Explicit model changes must carry the corresponding resolved profile.
     Copies ``command_timeout`` and ``context_length`` from the parent
     config so that context window management stays active across all
-    pipeline phases.
+    pipeline phases. *wall_minutes* bounds the session; None inherits the
+    parent's value.
     """
     effective_profile = profile or claude_config.profile
     effective_model = model or (profile.model if profile else claude_config.model)
@@ -102,6 +108,12 @@ def _phase_config(
         raise ConfigError(
             "Phase model does not match its profile; supply a resolved profile"
         )
+
+    max_wall_seconds = (
+        wall_minutes * 60
+        if wall_minutes is not None
+        else claude_config.max_wall_seconds
+    )
 
     return BugFixClaudeConfig(
         model=effective_model,
@@ -118,6 +130,15 @@ def _phase_config(
         effort=effort or claude_config.effort,
         profile=effective_profile,
         xml_tool_fallback=claude_config.xml_tool_fallback,
+        wall_optimizations=(
+            wall_optimizations
+            if wall_optimizations is not None
+            else config.wall_optimizations
+        ),
+        max_wall_seconds=max_wall_seconds,
+        max_iterations=max_iterations,
+        wrapup_at=wrapup_at,
+        idle_turns=idle_turns,
     )
 
 
@@ -172,6 +193,8 @@ def _describe_triage_effort(claude_config: ClaudeConfig, config: BugFixConfig) -
 def _triage_phase_config(
     claude_config: ClaudeConfig,
     config: BugFixConfig,
+    *,
+    wall_minutes: int | None = None,
 ) -> BugFixClaudeConfig:
     """Triage config with ``advanced.triage_effort`` applied.
 
@@ -179,16 +202,42 @@ def _triage_phase_config(
     which absorbs Phase 0.5. Triage defaults to ``low`` in every mode; the
     override is opt-out through ``triage_effort: inherit``. The series
     cluster-partition session uses the same config.
+
+    Triage is a bounded lookup, not a resolution: cap its turns and wall time
+    so a RED-triage search cannot consume an hour of the run.
     """
     effort = config.triage_effort
+    wm = wall_minutes if wall_minutes is not None else config.triage_wall_minutes
+    profile = claude_config.profile
+    if effort and _needs_reasoning_effort_override(profile):
+        profile = replace(
+            profile, params={**profile.params, "reasoning_effort": effort}
+        )
+    base = _phase_config(
+        claude_config,
+        config,
+        effort=effort or None,
+        profile=profile if effort else None,
+        wall_minutes=wm,
+        max_iterations=config.triage_max_iterations,
+        wall_optimizations=False,
+    )
+    return base
+
+
+def _resolution_effort_override(
+    claude_config: ClaudeConfig, config: BugFixConfig
+) -> tuple[str | None, ModelProfile | None]:
+    """Effort/profile pair for resolution; (None, None) inherits the run."""
+    effort = config.resolution_effort
     if not effort:
-        return _phase_config(claude_config, config)
+        return None, None
     profile = claude_config.profile
     if _needs_reasoning_effort_override(profile):
         profile = replace(
             profile, params={**profile.params, "reasoning_effort": effort}
         )
-    return _phase_config(claude_config, config, effort=effort, profile=profile)
+    return effort, profile
 
 
 def _run_fused_pre_red_phase(
@@ -908,17 +957,16 @@ def _worktree_changed(config: BugFixConfig, base_head: str) -> bool:
 
 
 def _compact_diff_overview(config: BugFixConfig, base_head: str) -> str:
-    """Stat + file list for the applied diff, with fetch instructions.
+    """Stat + one-file-per-line list for the applied diff, with fetch hints.
 
     Diffs the working tree (like the documented ``git diff <base> -- file``),
-    not HEAD, so the overview and the bytes the reviewer fetches agree.
+    not HEAD, so the overview and the bytes the reviewer fetches agree. The
+    explicit list is kept: an ablation measured that dropping it as
+    "duplicated" cost ~30 extra exploration turns per resolver session, far
+    more than the list's own tokens. Neither is capped.
     """
-    rev = [base_head]
-    stat = "\n".join(_git_lines(config.repo_path, "diff", "--stat", *rev)).strip()
-    files = "\n".join(
-        f"  - {path}"
-        for path in _git_lines(config.repo_path, "diff", "--name-only", *rev)
-    )
+    stat = _overview_stat(config.repo_path, base_head)
+    files = _named_paths(config.repo_path, "diff", "--name-only", base_head)
     return (
         f"{stat}\n\n"
         "The full applied diff is omitted to save context. For exact bytes, run:\n"
@@ -928,17 +976,16 @@ def _compact_diff_overview(config: BugFixConfig, base_head: str) -> str:
 
 
 def _compact_fix_overview(config: BugFixConfig, commit: str) -> str:
-    """Stat + file list + fetch instructions instead of the full fix diff.
+    """Stat + one-file-per-line list instead of the full fix diff.
 
     Fused sessions used to resend the complete diff (hundreds of KB) on every
     tool iteration. The agent can fetch exact per-file bytes with `git show`,
-    so the prompt carries only the overview.
+    so the prompt carries only the overview. The explicit list stays (see
+    ``_compact_diff_overview``); only the diff bytes are omitted.
     """
-    rev = f"{commit}^1..{commit}"
-    stat = "\n".join(_git_lines(config.repo_path, "diff", "--stat", rev)).strip()
-    file_list = "\n".join(
-        f"  - {path}"
-        for path in _git_lines(config.repo_path, "diff", "--name-only", rev)
+    stat = _overview_stat(config.repo_path, f"{commit}^1..{commit}")
+    files = _named_paths(
+        config.repo_path, "diff", "--name-only", f"{commit}^1..{commit}"
     )
     return (
         f"{stat}\n\n"
@@ -946,7 +993,7 @@ def _compact_fix_overview(config: BugFixConfig, commit: str) -> str:
         f"  git show {commit} -- <file>\n"
         "or, for the whole merge change:\n"
         f"  git diff {commit}^1 {commit} -- <file>\n\n"
-        f"Changed files:\n{file_list}"
+        f"Changed files:\n{files}"
     )
 
 
@@ -1245,7 +1292,11 @@ def _generate_cluster_plan(
         try:
             asyncio.run(
                 claude_run(
-                    _phase_config(claude_config, config),
+                    _phase_config(
+                        claude_config,
+                        config,
+                        wall_minutes=config.aux_wall_minutes,
+                    ),
                     [prompt.prompt()],
                     tracker=tracker,
                 )
@@ -1334,7 +1385,11 @@ def _repair_cluster_plan(
     try:
         asyncio.run(
             claude_run(
-                _phase_config(claude_config, config),
+                _phase_config(
+                    claude_config,
+                    config,
+                    wall_minutes=config.aux_wall_minutes,
+                ),
                 [prompt.prompt()],
                 tracker=tracker,
             )
@@ -1624,7 +1679,9 @@ def phase_0_5c_test_port(
         run_verification=not bool(config.source_fix_commits),
     )
 
-    claude_config_test = _phase_config(claude_config, config)
+    claude_config_test = _phase_config(
+        claude_config, config, wall_minutes=config.aux_wall_minutes
+    )
 
     asyncio.run(claude_run(claude_config_test, [prompt.prompt()], tracker=tracker))
 
@@ -1658,9 +1715,20 @@ def _run_fused_session(
     wrapup_at: int | None = None,
     wrapup_message: str = "",
     idle_turns: int | None = None,
+    wall_minutes: int | None = None,
+    wall_optimizations: bool | None = None,
+    effort: str | None = None,
+    profile: ModelProfile | None = None,
 ) -> None:
     """Run one fused agent session; always restore refs it may have moved."""
-    session_config = _phase_config(claude_config, config)
+    session_config = _phase_config(
+        claude_config,
+        config,
+        wall_minutes=wall_minutes,
+        wall_optimizations=wall_optimizations,
+        effort=effort,
+        profile=profile,
+    )
     if max_iterations is not None or wrapup_at is not None or idle_turns is not None:
         session_config = replace(
             session_config,
@@ -1686,13 +1754,37 @@ def _fused_artifact_dir(tracker) -> str:
 
 
 def _read_fused_result(path: str) -> dict:
-    """Read a fused session's JSON result; an unusable file yields ``{}``."""
+    """Read a fused session's JSON result; an unusable file yields ``{}``.
+
+    Sessions occasionally append prose or a second JSON block after the
+    documented object ("Extra data: line N"). The first object is still the
+    result the pipeline asked for, so a strict parse failure falls back to
+    decoding that object; rejecting it costs a full retry and the legacy
+    fallback (measured on PHP 8.3: 8,641 s, 62.7 M tokens).
+    """
     try:
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
+            text = f.read()
+    except OSError as e:
         log.warning("Fused session: cannot read %s: %s", path, e)
         return {}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        if start < 0:
+            log.warning("Fused session: no JSON object in %s", path)
+            return {}
+        try:
+            data, _end = json.JSONDecoder().raw_decode(text[start:])
+            log.warning(
+                "Fused session: %s has trailing content after the JSON object; "
+                "using the first object",
+                path,
+            )
+        except json.JSONDecodeError as e:
+            log.warning("Fused session: cannot read %s: %s", path, e)
+            return {}
     return data if isinstance(data, dict) else {}
 
 
@@ -1755,7 +1847,27 @@ def _is_test_only_path(path: str) -> bool:
     name = parts[-1]
     return (
         any(part in _TEST_DIR_PARTS for part in parts[:-1])
-        or name.startswith(("test_", "tst_", "tst-", "bug-", "spec_"))
+        # A project's own test-suite directory and conventions: sessions adapt
+        # the fix's tests into whatever harness the target actually runs
+        # (rsync's testsuite/*.test, PHP's *.phpt, bats suites).
+        or any(part in ("testsuite", "test-suite", "testdata") for part in parts[:-1])
+        or name.endswith((".test", ".phpt", ".bats", ".t"))
+        or name.startswith(
+            (
+                "test_",
+                "tst_",
+                "tst-",
+                "bug-",
+                "spec_",
+                # Test-runner entry points are part of the test tree: a fix's
+                # new tests can require runner changes (PHP's run-tests.php).
+                "runtest",
+                "run-test",
+                "run_test",
+                # Standalone test programs (rsync's t_stub.c, t_acl.c, ...).
+                "t_",
+            )
+        )
         or "_test." in name
         or "_spec." in name
     )
@@ -1936,6 +2048,7 @@ def _validate_fused_pre_red(
     config: BugFixConfig,
     base_head: str,
     declared_tests: set[str] | None = None,
+    leftovers: list[str] | None = None,
 ) -> list[str]:
     """Objections that make a pre-RED session unusable (empty means accept).
 
@@ -2025,9 +2138,14 @@ def _validate_fused_pre_red(
                 for _s, base, path in _changed_paths(repo, prereq):
                     allowed |= {base, path}
             # Added files are adaptations of the ported prereq; modified or
-            # deleted files must belong to the prereq's own diff.
+            # deleted files must belong to the prereq's own diff. Test paths
+            # are exempt: a session may need to carry a test-runner change
+            # (e.g. runtests.sh) with the prerequisite, and test code cannot
+            # smuggle production changes.
             bad = sorted(
-                p for s, _b, p in paths if s[0] in "MD" and ok(p) and p not in allowed
+                p
+                for s, _b, p in paths
+                if s[0] in "MD" and ok(p) and p not in allowed and not is_test(p)
             )
             if prereq and bad:
                 problems.append(
@@ -2049,6 +2167,8 @@ def _validate_fused_pre_red(
                     "leftovers commit changed unclaimed production paths: "
                     + ", ".join(bad[:5])
                 )
+                if leftovers is not None:
+                    leftovers.extend(bad)
     return problems
 
 
@@ -2104,6 +2224,70 @@ def _changed_paths(repo: str, commit: str) -> list[tuple[str, str, str]]:
             break
         paths.append((status[0], base, fix_path))
     return paths
+
+
+def _repo_build_rel(repo: str, build_dir: str | None) -> str:
+    """Repo-relative build dir ("" when not a strict subdir).
+
+    ``build_dir`` is often relative ("build", "."), so resolve it against the
+    repository, never the process CWD.
+    """
+    repo_real = os.path.realpath(repo)
+    target = build_dir or repo_real
+    if not os.path.isabs(target):
+        target = os.path.join(repo_real, target)
+    rel = os.path.relpath(os.path.realpath(target), repo_real)
+    if rel in ("", ".") or rel.startswith(".."):
+        return ""
+    return rel.rstrip("/")
+
+
+def _stage_session_leftovers(config: BugFixConfig) -> None:
+    """Stage the session's leftovers, excluding its in-repo build tree.
+
+    Build artifacts are not part of the port; staging them bloats the
+    leftovers commit (glibc: 16,364 paths) and forces a later strip.
+    """
+    repo = config.repo_path
+    rel = _repo_build_rel(repo, config.build_dir)
+    if rel:
+        _run_git(repo, ["add", "-A", "--", ".", f":(exclude){rel}"])
+    else:
+        _run_git(repo, ["add", "-A"])
+
+
+def _salvage_pre_red_leftovers(
+    config: BugFixConfig, base_head: str, leftovers: list[str]
+) -> bool:
+    """Drop unclaimed paths from the leftovers commit instead of the session.
+
+    Build output committed by a session reads as an unclaimed production
+    change and would discard the whole session to the legacy fallback (glibc:
+    1,871 s / 5.8 M tokens). Rewinding only that commit and restoring the
+    paths to *base_head* keeps the legitimate port. False when the leftovers
+    commit is not HEAD, so earlier session commits still fall back.
+    """
+    repo = config.repo_path
+    head_subject = _git_lines(repo, "log", "-1", "--format=%s")
+    if not head_subject or not head_subject[0].startswith("fused-pre-red:"):
+        return False
+    if _run_git(repo, ["reset", "--soft", "HEAD^"]).exit_code != 0:
+        return False
+    # One git call per class: a build that ran in the session can leave
+    # hundreds of artifacts, and a per-path `git rm` costs seconds each.
+    restore = [p for p in leftovers if git_cat_file_exists(repo, base_head, p)]
+    remove = [p for p in leftovers if p not in set(restore)]
+    if restore:
+        _run_git(repo, ["checkout", base_head, "--", *restore])
+    if remove:
+        _run_git(repo, ["rm", "-f", "--ignore-unmatch", "--", *remove])
+    _stage_session_leftovers(config)
+    if _run_git(repo, ["diff", "--cached", "--quiet"]).exit_code != 0:
+        git_commit(
+            repo,
+            f"fused-pre-red: commit remaining pre-RED changes for {config.issue_id}",
+        )
+    return True
 
 
 @dataclass(frozen=True)
@@ -2422,6 +2606,206 @@ def _transient_session_error(error: Exception) -> bool:
     return bool(_TRANSIENT_STATUS_RE.search(text))
 
 
+def _deterministic_pre_red(
+    config: BugFixConfig,
+    state: PipelineState,
+    tracker,
+    base_head: str,
+    result_path: str,
+    report_path: str,
+) -> dict | None:
+    """Port the fix's test files verbatim, skipping the LLM pre-RED session.
+
+    When every production path the fix changes is byte-identical on the target
+    and the tests are identical or added by the fix, there is nothing to plan
+    or adapt; Phase 1's RED check still validates the port. Returns the
+    assessment, or None so the session runs.
+    """
+    repo = config.repo_path
+    commit = config.source_fix_commit
+    if not commit or config.source_fix_commits:
+        return None
+    # Without a test command Phase 1 cannot validate RED, so the lane's
+    # "no session needed" claim would rest on nothing.
+    if not (config.test_command or "").strip():
+        return None
+    if git_is_ancestor(repo, commit, "HEAD") or _fix_content_applied(
+        repo, base_head, commit
+    ):
+        return None
+    # Packaging carriers need the session's plumbing.
+    if _repo_has_packaging(repo, "HEAD"):
+        return None
+    states = _path_states(repo, config.target_branch, commit)
+    if not states:
+        return None
+    declared = set(identify_test_files(state.seed))
+    tests = [
+        item
+        for item in states
+        if _is_test_only_path(item.path)
+        or _is_declared_test(item.path)
+        or item.path in declared
+    ]
+    others = [item for item in states if item not in tests]
+    if not tests:
+        return None
+    # Modified tests must apply as written; production paths are resolution's
+    # job. Verbatim means all production paths are already identical.
+    verbatim = all(item.state == "same" for item in others)
+    if not verbatim and not config.pre_red_fast_tests:
+        return None
+    # From here the lane mutates the worktree and index; every decline must
+    # leave the tree exactly as it found it, or the fused session starts on
+    # a dirty tree. Snapshot what the touched paths and the staged set look
+    # like and restore them on the way out.
+    staged_patch = _run_git(repo, ["diff", "--cached", "--binary"]).stdout
+    saved_worktree: dict[str, bytes | None] = {}
+    for item in tests:
+        p = os.path.join(repo, item.path)
+        saved_worktree[item.path] = Path(p).read_bytes() if os.path.isfile(p) else None
+
+    def rollback_lane() -> None:
+        if git_rev_parse(repo, "HEAD") != base_head:
+            _run_git(repo, ["reset", "-q", "--mixed", base_head])
+        else:
+            _run_git(repo, ["reset", "-q"])
+        for path, blob in saved_worktree.items():
+            fp = Path(os.path.join(repo, path))
+            if blob is None:
+                if fp.is_file():
+                    fp.unlink()
+                _run_git(repo, ["rm", "-q", "--cached", "--ignore-unmatch", "--", path])
+            else:
+                fp.write_bytes(blob)
+        if staged_patch.strip():
+            _run_git(repo, ["apply", "--cached", "--binary", "-"], input=staged_patch)
+
+    ported_by_patch: list[str] = []
+    for item in tests:
+        if item.state == "absent" and item.status[0] in "RC":
+            # A rename with target-side bytes is not a verbatim port; an
+            # earlier iteration may already have applied a patch.
+            rollback_lane()
+            return None
+        if item.state == "same" or (item.status == "A" and item.state == "absent"):
+            continue
+        if verbatim:
+            return None
+        patch = _run_git(repo, ["diff", f"{commit}^1", commit, "--", item.path]).stdout
+        check = _run_git(repo, ["apply", "--check", "-"], input=patch)
+        if not check.success:
+            rollback_lane()
+            return None
+        applied = _run_git(repo, ["apply", "-"], input=patch)
+        if not applied.success:
+            rollback_lane()
+            return None
+        ported_by_patch.append(item.path)
+    for item in tests:
+        if item.path in set(ported_by_patch):
+            continue
+        if not _run_git(repo, ["checkout", commit, "--", item.path]).success:
+            log.warning("Deterministic pre-RED: checkout of %s failed", item.path)
+            rollback_lane()
+            return None
+    if not _run_git(repo, ["add", "--", *[item.path for item in tests]]).success:
+        log.warning("Deterministic pre-RED: staging the test port failed")
+        rollback_lane()
+        return None
+    staged = _git_lines(repo, "diff", "--name-only", "--cached")
+    intended = {item.path for item in tests}
+    # A pre-existing staged change must not ride along under test-port:.
+    if not staged or not set(staged) <= intended:
+        if staged:
+            log.warning(
+                "Deterministic pre-RED: staged paths outside the fix's tests "
+                "(%s) — running the fused session",
+                ", ".join(set(staged) - intended),
+            )
+        rollback_lane()
+        return None
+    if not _run_git(
+        repo, ["commit", "--no-verify", "-m", f"test-port: {config.issue_id}"]
+    ).success:
+        log.warning("Deterministic pre-RED: test-port commit failed")
+        rollback_lane()
+        return None
+    changed = set(_git_lines(repo, "diff", "--name-only", base_head, "HEAD"))
+    tests_ported = [item.path for item in tests if item.path in changed]
+    if not tests_ported:
+        log.warning(
+            "Deterministic pre-RED: test checkout produced no committed change "
+            "— running the fused session"
+        )
+        rollback_lane()
+        return None
+    assessment = {
+        # The lane exists to port a fix's regression tests, so bug-fix is the
+        # correct classification for Phase 1's RED logic: a ported test that
+        # passes on the unmodified target must reach Phase 1.5 triage, not be
+        # waved through as "feature/refactor, RED not applicable". The
+        # completeness check is unaffected either way: files_to_skip is empty.
+        "commit_type": "bug-fix",
+        "files_to_skip": [],
+        "regeneration_commands": [],
+        "lint_commands": [],
+        "verification_commands": [config.test_command] if config.test_command else [],
+        "estimated_difficulty": "EASY",
+        "recommendation": "PROCEED",
+        "priority_files": [item.path for item in states],
+        "reasoning": (
+            "Deterministic pre-RED lane, "
+            + (
+                "verbatim: every production path the fix changes is "
+                "byte-identical on the target"
+                if verbatim
+                else "test port: the fix's test patch applied cleanly onto "
+                "diverged production paths (their adaptation is "
+                "resolution's job)"
+            )
+            + "; the test files were ported without a session. Commit type "
+            "and prerequisites were not assessed by this lane — the build "
+            "and verification gates remain the backstop."
+        ),
+        "prerequisites": [],
+        "test_files": tests_ported,
+        "tests_ported": tests_ported,
+    }
+    with open(result_path, "w") as fh:
+        json.dump(assessment, fh, indent=2)
+    with open(report_path, "w") as fh:
+        fh.write(
+            "# Deterministic pre-RED\n\n"
+            + assessment["reasoning"]
+            + "\n\nTests ported:\n"
+            + "".join(f"- {path}\n" for path in tests_ported)
+        )
+    state.triage_assessment = assessment
+    state.ported_test_files = tests_ported
+    state.priority_files = assessment["priority_files"] or state.allowed_modules
+    if state.dossier:
+        state.dossier.add(
+            "Semantic triage (deterministic pre-RED)",
+            json.dumps(assessment, indent=2),
+            "Phase 0.5 deterministic fast path",
+        )
+    if tracker:
+        tracker.record_gate(
+            "pre_red_mode",
+            "deterministic_verbatim" if verbatim else "deterministic_test_port",
+        )
+        tracker.record_gate("test_files_ported", str(len(tests_ported)))
+        tracker.record_gate("prerequisites_ported", "0")
+    log.info(
+        "Phase 0.5: deterministic pre-RED (%s) — ported %d test file(s), "
+        "no session needed",
+        "verbatim" if verbatim else "test patch applied",
+        len(tests_ported),
+    )
+    return assessment
+
+
 def _run_fused_pre_red(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -2445,6 +2829,12 @@ def _run_fused_pre_red(
     output_dir = _fused_artifact_dir(tracker)
     result_path = os.path.join(output_dir, FUSED_PRE_RED_RESULT_FILE)
     report_path = os.path.join(output_dir, FUSED_PRE_RED_REPORT_FILE)
+
+    fast = _deterministic_pre_red(
+        config, state, tracker, base_head, result_path, report_path
+    )
+    if fast is not None:
+        return fast
 
     facts, needs_build = _pre_red_facts(repo, config.target_branch, commit)
     prompt = FusedPreRedPrompt(
@@ -2491,7 +2881,15 @@ def _run_fused_pre_red(
         Path(result_path).unlink(missing_ok=True)
         Path(repo, FUSED_PRE_RED_RESULT_FILE).unlink(missing_ok=True)
         try:
-            _run_fused_session(config, claude_config, state, prompt.prompt(), tracker)
+            _run_fused_session(
+                config,
+                claude_config,
+                state,
+                prompt.prompt(),
+                tracker,
+                wall_minutes=config.pre_red_wall_minutes,
+                wall_optimizations=False,
+            )
         except Exception as e:
             _discard_fused_session(repo, base_head)
             reject_attempt()
@@ -2571,7 +2969,7 @@ def _run_fused_pre_red(
                     "Fused pre-RED: could not stage leftover test/packaging files"
                 )
         else:
-            _run_git(repo, ["add", "-A"])
+            _stage_session_leftovers(config)
         if _run_git(repo, ["diff", "--cached", "--quiet"]).exit_code != 0:
             git_commit(
                 repo,
@@ -2583,7 +2981,35 @@ def _run_fused_pre_red(
     declared_tests = set(_strings(result.get("test_files"))) | set(
         identify_test_files(state.seed)
     )
-    problems = _validate_fused_pre_red(config, base_head, declared_tests)
+    leftovers: list[str] = []
+    problems = _validate_fused_pre_red(
+        config, base_head, declared_tests, leftovers=leftovers
+    )
+    if (
+        problems
+        and leftovers
+        and all(
+            p.startswith("leftovers commit changed unclaimed production paths:")
+            for p in problems
+        )
+        and _salvage_pre_red_leftovers(config, base_head, leftovers)
+    ):
+        log.warning(
+            "Fused pre-RED: dropped %d unclaimed path(s) from the leftovers "
+            "commit instead of discarding the session: %s",
+            len(leftovers),
+            ", ".join(leftovers[:5]),
+        )
+        if state.dossier:
+            state.dossier.add(
+                "Fused pre-RED leftovers dropped",
+                "\n".join(leftovers[:20]),
+                "Phase 0.5 fused pre-RED salvage",
+            )
+        leftovers: list[str] = []
+    problems = _validate_fused_pre_red(
+        config, base_head, declared_tests, leftovers=leftovers
+    )
     if problems:
         if tracker:
             tracker.record_gate("pre_red_reject", "; ".join(problems)[:300])
@@ -2617,7 +3043,9 @@ def _run_fused_pre_red(
     tests_ported = session_tests or _strings(result.get("tests_ported"))
     # The leftovers commit can still carry force-added scratch; apply the same
     # strip the resolver path uses.
-    stripped = _strip_session_scratch(repo, base_head, keep=set(state.seed))
+    stripped = _strip_session_scratch(
+        repo, base_head, keep=set(state.seed), build_dir=config.build_dir
+    )
     if stripped is None:
         log.warning("Fused pre-RED: could not strip session scratch — falling back")
         _discard_fused_session(repo, base_head)
@@ -2655,7 +3083,10 @@ def _run_fused_pre_red(
             + [p for p in planned if p in changed]
         )
     )
-    if expected and not any(_is_test_path(f) or _is_declared_test(f) for f in ported):
+    if expected and not any(
+        _is_test_path(f) or _is_declared_test(f) or _is_test_only_path(f)
+        for f in ported
+    ):
         log.warning(
             "Fused pre-RED: no regression test was ported (planned %s) — falling back",
             ", ".join(expected[:5]),
@@ -2873,7 +3304,7 @@ def phase_1_5_red_triage(
         triage_assessment=triage_json,
     )
 
-    claude_config_triage = _phase_config(claude_config, config)
+    claude_config_triage = _triage_phase_config(claude_config, config)
 
     # The triage session is a full agent with a shell and can commit for
     # itself, like Phase 0.5's. Unlike that one, Phase 1's baseline build
@@ -4558,7 +4989,9 @@ def phase_4a_build_recovery(
     """Agent-assisted build/test error recovery. Adapts code to the target branch API."""
     context = create_context_str(claude_config, config)
 
-    claude_config_4a = _phase_config(claude_config, config)
+    claude_config_4a = _phase_config(
+        claude_config, config, wall_minutes=config.aux_wall_minutes
+    )
     # Dirt that predates Phase 4a (pipeline evidence, agent-session build
     # output) is not ours to discard; only what the build/test commands in
     # this phase add on top of this baseline.
@@ -4769,6 +5202,118 @@ def _previous_failures_section(state: PipelineState) -> str:
     return "\n".join(lines)
 
 
+def _named_paths(repo_path: str, *args: str) -> str:
+    """One-file-per-line path list for the prompt, uncapped."""
+    paths = [p for p in _git_lines(repo_path, *args) if p.strip()]
+    return "\n".join(f"  - {p}" for p in paths) or "  (none)"
+
+
+def _overview_stat(repo_path: str, *rev: str) -> str:
+    """``git diff --stat`` for the prompt, uncapped on purpose.
+
+    Capping it (and the path list) made agents re-fetch the removed names,
+    costing more turns than the saved lines (measured).
+    """
+    lines = [
+        line.strip()
+        for line in _git_lines(repo_path, "diff", "--stat", *rev)
+        if line.strip()
+    ]
+    return "\n".join(lines) if lines else "(no diff)"
+
+
+# 4b is a long build/fix loop; the full dossier belongs on disk, not in every
+# turn. Keep the prompt bounded to the state and evidence a fixer needs.
+_PHASE_4B_BRIEF_MAX_CHARS = 12_000
+_PHASE_4B_ITEM_CHARS = 1_200
+
+
+def _cap_evidence(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[... {len(text) - limit} chars omitted]"
+
+
+def _compact_triage_brief(triage: dict) -> str:
+    """Operational triage fields only, not the full assessment document."""
+    if not isinstance(triage, dict) or not triage:
+        return "(none recorded)"
+    lines: list[str] = []
+    for key in (
+        "estimated_difficulty",
+        "recommendation",
+        "priority_files",
+        "files_to_skip",
+        "verification_commands",
+        "lint_commands",
+        "regeneration_commands",
+    ):
+        value = triage.get(key)
+        if value in (None, "", [], {}):
+            continue
+        rendered = value if isinstance(value, str) else json.dumps(value)
+        lines.append(f"- {key}: {_cap_evidence(rendered, 600)}")
+    reasoning = triage.get("reasoning")
+    if isinstance(reasoning, str) and reasoning.strip():
+        lines.append(f"- reasoning: {_cap_evidence(reasoning, 600)}")
+    return "\n".join(lines) or "(none recorded)"
+
+
+def _recent_dossier_brief(state: PipelineState) -> str:
+    """The last few dossier entries and strategy outcomes, capped."""
+    dossier = state.dossier
+    items = getattr(dossier, "items", []) if dossier else []
+    parts = [
+        f"### {item.label}\n{_cap_evidence(item.content, _PHASE_4B_ITEM_CHARS)}"
+        for item in items[-3:]
+    ]
+    strategies = getattr(dossier, "strategies", []) if dossier else []
+    if strategies:
+        lines = ["### Strategies attempted"]
+        for strategy in strategies[-6:]:
+            line = f"- {strategy.strategy}: {strategy.outcome}"
+            if strategy.commentary:
+                line += f" — {_cap_evidence(strategy.commentary, 300)}"
+            lines.append(line)
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) or "(no dossier items recorded)"
+
+
+def _phase_4b_state_facts(config: BugFixConfig, state: PipelineState) -> str:
+    """Deterministic repository and failure state for the 4b prompt."""
+    lines: list[str] = []
+    try:
+        head = git_rev_parse(config.repo_path, "HEAD")
+    except Exception:
+        head = ""
+    if head:
+        lines.append(f"- HEAD: {head[:12]}")
+    conflicts = _git_lines(config.repo_path, "diff", "--name-only", "--diff-filter=U")
+    lines.append(
+        "- unresolved conflicts: " + (", ".join(conflicts) if conflicts else "none")
+    )
+    if state.force_resolved:
+        reason = state.force_resolved_reason or "no reason recorded"
+        lines.append(f"- force-resolved tree: yes ({reason})")
+    stat = _git_lines(config.repo_path, "show", "--stat", "--oneline", "HEAD")
+    if stat:
+        lines.append("- current commit:\n" + "\n".join(stat[:40]))
+    for label, value in (
+        ("last baseline build exit", state.baseline_build_exit),
+        ("last baseline test exit", state.baseline_test_exit),
+    ):
+        if value:
+            lines.append(f"- {label}: {value}")
+    for label, value in (
+        ("last baseline build output", state.baseline_build_output),
+        ("RED check output", state.red_passed_output),
+    ):
+        if isinstance(value, str) and value.strip():
+            lines.append(f"- {label}:\n{_cap_evidence(value, 1200)}")
+    return "\n".join(lines) or "(no state recorded)"
+
+
 def phase_4b_run_and_fix(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -4794,11 +5339,31 @@ def phase_4b_run_and_fix(
     """
     extra_verification = list(extra_verification or [])
     dossier_text = format_dossier(state.dossier) if state.dossier else ""
-    triage_json = (
-        json.dumps(state.triage_assessment, indent=2)
-        if state.triage_assessment
-        else "{}"
+
+    # The full dossier belongs on disk; the prompt carries a bounded brief
+    # plus a pointer to it.
+    dossier_path = None
+    if tracker and dossier_text:
+        dossier_path = os.path.join(tracker.output_dir, "phase_4b_dossier.md")
+        try:
+            with open(dossier_path, "w") as f:
+                f.write(dossier_text)
+        except OSError:
+            dossier_path = None
+
+    brief_body = (
+        "Phase 4b last-resort recovery: earlier phases did not produce a clean "
+        "build/test.\n\n"
+        f"{_phase_4b_state_facts(config, state)}\n\n"
+        "Most recent pipeline evidence:\n"
+        f"{_recent_dossier_brief(state)}\n\n"
+        "Semantic triage essentials:\n"
+        f"{_compact_triage_brief(state.triage_assessment)}"
     )
+    brief_body = _cap_evidence(brief_body, _PHASE_4B_BRIEF_MAX_CHARS - 200)
+    if dossier_path:
+        brief_body += f"\nFull dossier (older phases): {dossier_path}"
+    state_brief = f"<state_brief>\n{brief_body}\n</state_brief>"
 
     # Failures collected by Phase 4 and the post-4a verify are the run's only
     # description of what is broken; pass them in rather than making 4b rediscover.
@@ -4821,13 +5386,7 @@ def phase_4b_run_and_fix(
 {_extra_verification_section(extra_verification)}
 {previous_failures}
 
-<pipeline_dossier>
-{dossier_text}
-</pipeline_dossier>
-
-<semantic_triage>
-{triage_json}
-</semantic_triage>
+{state_brief}
 """
 
     phase_4b_profile = config.phase_4b_profile
@@ -4850,8 +5409,19 @@ def phase_4b_run_and_fix(
         thinking={"type": "adaptive"},
         effort="max",
         profile=phase_4b_profile,
+        wall_minutes=config.phase_4b_wall_minutes,
+        max_iterations=config.phase_4b_max_iterations,
+        wall_optimizations=config.wall_optimizations,
     )
     ext_claude_config.max_thinking_tokens = 1048576
+    if config.phase_4b_wrapup_at is not None:
+        ext_claude_config.wrapup_at = config.phase_4b_wrapup_at
+        ext_claude_config.wrapup_message = (
+            "You are near the turn budget. Stop exploring: write the required "
+            "result file now (the success file only if build and test really "
+            "pass, otherwise the failure file with the blocking errors), then "
+            "finish."
+        )
     log.info(
         "Phase 4b: recovery with %s (pipeline model is %s)",
         phase_4b_model,
@@ -4864,6 +5434,8 @@ def phase_4b_run_and_fix(
         test_command=config.test_command,
         build_dir=config.build_dir,
         max_build_test_retries=config.max_build_test_retries,
+        output_dir=config.repo_path,
+        wall_optimizations=config.wall_optimizations,
     )
 
     steps = [
@@ -5094,6 +5666,14 @@ _SCRATCH_PREFIXES = (
     ".agent-home/",
     ".pytest_cache/",
     "__pycache__/",
+    # Conventional in-repo build trees. The strip only drops a path here when
+    # it did not exist at the base commit, so a repository that deliberately
+    # tracks files under one of these names keeps them.
+    "build/",
+    "_build/",
+    ".build/",
+    "cmake-build",
+    "bazel-out/",
 )
 
 # Files test runs commonly leave behind. They belong in a backport only when the
@@ -5140,7 +5720,10 @@ def _is_strippable(repo: str, ref: str, path: str) -> bool:
 
 
 def _strip_session_scratch(
-    repo: str, base_head: str, keep: set[str] | None = None
+    repo: str,
+    base_head: str,
+    keep: set[str] | None = None,
+    build_dir: str | None = None,
 ) -> list[str] | None:
     """Drop force-added build scratch and test-run output from the commit.
 
@@ -5155,9 +5738,26 @@ def _strip_session_scratch(
     """
     keep = keep or set()
     changed = git_diff_name_only_range(repo, base_head, "HEAD")
+    # An in-repo build tree is output, never part of the port. Naming it here
+    # catches artifacts whose names do not match the generic scratch patterns
+    # (glibc's build/Makefile, build/Versions.*, ...), which a `git add -A`
+    # inside a resolved session otherwise commits (measured: 16,497 files in
+    # one candidate patch).
+    rel_build = _repo_build_rel(repo, build_dir)
+
+    def in_build_tree(path: str) -> bool:
+        return bool(rel_build) and (
+            path == rel_build or path.startswith(rel_build + "/")
+        )
 
     def is_droppable(path: str) -> bool:
-        return path not in keep and _is_strippable(repo, base_head, path)
+        if path in keep:
+            return False
+        if _is_strippable(repo, base_head, path):
+            return True
+        # Inside the build tree, drop only paths the base does not track: a
+        # tracked file there can be real content the session changed.
+        return in_build_tree(path) and not git_cat_file_exists(repo, base_head, path)
 
     dropped = [f for f in changed if is_droppable(f)]
     if not dropped:
@@ -5616,7 +6216,11 @@ def cherry_pick_batch_and_resolve(
             )
             asyncio.run(
                 claude_run(
-                    _phase_config(claude_config, config),
+                    _phase_config(
+                        claude_config,
+                        config,
+                        wall_minutes=config.aux_wall_minutes,
+                    ),
                     [prompt.prompt()],
                     tracker=tracker,
                 )
@@ -5783,7 +6387,22 @@ def cherry_pick_and_resolve(
     context = create_context_str(claude_config, config)
     priority = state.priority_files if state.priority_files else state.allowed_modules
 
-    claude_config_resolve = _phase_config(claude_config, config)
+    _chunk_effort, _chunk_profile = _resolution_effort_override(claude_config, config)
+    claude_config_resolve = _phase_config(
+        claude_config,
+        config,
+        effort=_chunk_effort,
+        profile=_chunk_profile,
+        wall_minutes=config.resolution_wall_minutes,
+        # The per-chunk resolver and its retries run the same long session as
+        # the fused one; without an explicit cap they fall back to the
+        # runner's 9999 iterations (measured: PHP 8.1 retries ran 828 and 495
+        # turns, 2 h each).
+        max_iterations=config.resolution_max_iterations,
+        wrapup_at=config.resolution_wrapup_at,
+        idle_turns=config.resolution_idle_turns,
+        wall_optimizations=False,
+    )
 
     if not uu_files:
         return _finalize_resolution(
@@ -5936,12 +6555,13 @@ def _committed_conflict_markers(repo: str, base_head: str) -> list[str]:
 
 
 _FUSED_RESOLUTION_SCOPE = (
-    "One resolution session produced this backport; it self-reviewed. The "
-    "per-chunk resolver, substitution/rename/snap-back post-passes, "
+    "One resolution session produced this backport. The per-chunk resolver, "
+    "substitution/rename/snap-back post-passes, "
     "token/line-provenance/dead-config audits, the evidence-fed verification "
     "agent and Phase 3b's rollback point did not run. Phase 4 build/test, 4.1 "
-    "checks and 4.5 range-diff still apply. The triage-blind review (3a.2) is "
-    "run separately when `blind_review` is enabled."
+    "checks and 4.5 range-diff still apply. In-session self-review (Task E) "
+    "and the triage-blind review (3a.2) depend on `blind_review` and the "
+    "review thresholds; see the `blind_review` gate for what actually ran."
 )
 
 
@@ -5955,6 +6575,31 @@ def _fused_resolution_unmatched(config: BugFixConfig) -> bool:
     resolver.
     """
     return not _shares_content_with_fix(config)
+
+
+def _resolved_hunk_count(repo: str, base_head: str, files: list[str]) -> int:
+    """Hunks the resolution changed in the conflicted files.
+
+    The review gate cares about the size of the adaptation, not only how
+    many files conflicted: a single-file conflict can carry the whole port.
+    Fails safe — an uncountable diff reports a count above any threshold so
+    the review still runs.
+    """
+    if not files:
+        return 0
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--no-color", base_head, "HEAD", "--", *files],
+            cwd=repo,
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return sys.maxsize
+    if result.returncode != 0:
+        return sys.maxsize
+    text = result.stdout.decode("utf-8", errors="replace")
+    return sum(1 for line in text.split("\n") if line.startswith("@@"))
 
 
 def _run_fused_resolution(
@@ -6015,6 +6660,11 @@ def _run_fused_resolution(
         report_path=report_path,
         followup_fixes=followup_fixes,
         external_context_section=_external_context_section(config, "resolution"),
+        self_review=(
+            not config.blind_review
+            or config.review_min_conflicts > 0
+            or config.review_min_resolved_hunks > 0
+        ),
     )
     log.info(
         "%s: fused session — resolving %d conflicts in one prompt",
@@ -6023,6 +6673,9 @@ def _run_fused_resolution(
     )
     if tracker:
         tracker.record_gate("resolution_mode", "fused")
+    _resolution_effort, _resolution_profile = _resolution_effort_override(
+        claude_config, config
+    )
     _run_fused_session(
         config,
         claude_config,
@@ -6032,6 +6685,10 @@ def _run_fused_resolution(
         max_iterations=config.resolution_max_iterations,
         wrapup_at=config.resolution_wrapup_at,
         idle_turns=config.resolution_idle_turns,
+        wall_minutes=config.resolution_wall_minutes,
+        wall_optimizations=False,
+        effort=_resolution_effort,
+        profile=_resolution_profile,
         wrapup_message=(
             "You have used many turns. Stop exploring and re-verifying. Make "
             "only essential edits, run the build and test once, commit, write "
@@ -6086,7 +6743,9 @@ def _run_fused_resolution(
         )
         reject_attempt()
         return None
-    stripped = _strip_session_scratch(repo, base_head, keep=set(state.seed))
+    stripped = _strip_session_scratch(
+        repo, base_head, keep=set(state.seed), build_dir=config.build_dir
+    )
     if stripped is None:
         log.warning("%s: could not strip session scratch cleanly — falling back", label)
         reject_attempt()
@@ -6118,10 +6777,37 @@ def _run_fused_resolution(
                 "gate as a human spot-check, not a fallback.",
                 "Phase 2+3a fused session",
             )
-    if config.blind_review:
+    resolved_hunks = _resolved_hunk_count(repo, base_head, conflicted_files)
+    review_warranted = (
+        len(conflicted_files) > config.review_min_conflicts
+        or resolved_hunks > config.review_min_resolved_hunks
+    )
+    if config.blind_review and review_warranted:
         _run_triage_blind_review(
-            config, _phase_config(claude_config, config), state, tracker, base_head
+            config,
+            _phase_config(claude_config, config, wall_minutes=config.aux_wall_minutes),
+            state,
+            tracker,
+            base_head,
         )
+    elif config.blind_review:
+        log.info(
+            "Phase 3a.2 — blind review skipped: %d conflict(s) / %d hunk(s) "
+            "<= review_min_conflicts=%d, review_min_resolved_hunks=%d",
+            len(conflicted_files),
+            resolved_hunks,
+            config.review_min_conflicts,
+            config.review_min_resolved_hunks,
+        )
+        if tracker is not None:
+            tracker.record_gate(
+                "blind_review",
+                f"skipped ({len(conflicted_files)} files / "
+                f"{resolved_hunks} hunks below thresholds)",
+            )
+    if config.blind_review:
+        # Post-review guard, in both branches: a review that ran, a review
+        # that was gated off, must both leave a fallback-safe tree.
         if not git_is_ancestor(repo, base_head, "HEAD") or (
             git_rev_parse(repo, "HEAD") == base_head
         ):
@@ -6142,7 +6828,8 @@ def _run_fused_resolution(
         state.dossier.add(
             "Fused resolution",
             f"{len(conflicted_files)} source conflicts resolved in one session; "
-            "completion, build/test, checks and review ran in-session.",
+            "completion, build/test and checks ran in-session. Review depth "
+            "depends on the blind_review gate (Task E and/or 3a.2).",
             "Phase 2+3a fused session",
         )
         state.dossier.add(
@@ -6635,11 +7322,19 @@ def _run_triage_blind_review(
         external_context_section=_external_context_section(config, "review"),
     )
     # Review is bounded: it verifies and corrects, it does not re-resolve.
+    # It is read-only by design, so the wall tool set would only add schema
+    # tokens to every turn.
     review_config = replace(
         claude_config_resolve,
         max_iterations=config.review_max_iterations,
         wrapup_at=config.review_wrapup_at,
         idle_turns=config.review_idle_turns,
+        wall_optimizations=False,
+        max_wall_seconds=(
+            config.review_wall_minutes * 60
+            if config.review_wall_minutes is not None
+            else claude_config_resolve.max_wall_seconds
+        ),
         wrapup_message=(
             "You have used many review turns. Stop searching: apply only the "
             "corrections you have already justified, stage them, and finish."

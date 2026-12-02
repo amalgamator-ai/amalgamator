@@ -1183,3 +1183,128 @@ def test_fused_optimization_flags_parse():
     assert cfg.review_max_iterations == 60
     assert cfg.review_wrapup_at == 45
     assert cfg.review_idle_turns is None
+
+
+# ---------- advanced.profile: named behaviour presets ----------
+
+
+def test_no_profile_keeps_advanced_defaults():
+    cfg, _, _ = parse_bug_fix_config(_cfg_with_advanced({}))
+    assert cfg.profile == ""
+    assert cfg.profile_version == 0
+    assert cfg.fused_resolution is False
+    assert cfg.review_min_conflicts == 0
+
+
+def test_quick_profile_sets_mechanisms_and_budgets():
+    cfg, _, _ = parse_bug_fix_config(_cfg_with_advanced({"profile": "quick"}))
+    assert (cfg.profile, cfg.profile_version) == ("quick", 1)
+    assert cfg.fused_pre_red is True
+    assert cfg.fused_resolution is True
+    assert cfg.fused_compact_prompts is True
+    assert cfg.pre_red_fast_tests is True
+    assert cfg.wall_optimizations is True
+    assert cfg.review_min_conflicts == 5
+    assert cfg.max_resolution_retries == 1
+    assert cfg.phase_4b_max_iterations == 450
+
+
+def test_full_profile_reviews_everything_with_more_headroom():
+    cfg, _, _ = parse_bug_fix_config(_cfg_with_advanced({"profile": "full"}))
+    assert (cfg.profile, cfg.profile_version) == ("full", 1)
+    assert cfg.review_min_conflicts == 0
+    assert cfg.max_resolution_retries == 3
+    assert cfg.phase_4b_max_iterations == 600
+    assert cfg.resolution_wall_minutes == 120
+
+
+def test_explicit_advanced_key_overrides_profile():
+    cfg, _, _ = parse_bug_fix_config(
+        _cfg_with_advanced({"profile": "quick", "review_min_conflicts": 0})
+    )
+    assert cfg.review_min_conflicts == 0
+    assert cfg.fused_resolution is True
+
+
+def test_versioned_profile_alias_is_accepted():
+    cfg, _, _ = parse_bug_fix_config(_cfg_with_advanced({"profile": "quick/1"}))
+    assert (cfg.profile, cfg.profile_version) == ("quick", 1)
+
+
+@pytest.mark.parametrize("bad", ["turbo", "quick/2", "quick/abc", 3])
+def test_invalid_profile_is_rejected(bad):
+    with pytest.raises(ConfigError, match="profile"):
+        parse_bug_fix_config(_cfg_with_advanced({"profile": bad}))
+
+
+def test_empty_profile_means_advanced_defaults():
+    cfg, _, _ = parse_bug_fix_config(_cfg_with_advanced({"profile": ""}))
+    assert cfg.profile == ""
+    assert cfg.fused_resolution is False
+
+
+def test_profile_keys_are_recognized_advanced_settings():
+    """A typo in profiles.py must fail here, not silently do nothing."""
+    from auto_bug_fix.profiles import PROFILES
+
+    recognized = {
+        # Every key parse_bug_fix_config reads from the advanced section.
+        "timeout_minutes",
+        "max_build_test_retries",
+        "max_resolution_retries",
+        "forward_patch_id_lookback",
+        "allowlist_rename_expansion_cap",
+        "mechanical_resolution",
+        "snapback",
+        "evidence_checks",
+        "post_resolution_check",
+        "blind_review",
+        "fused_resolution",
+        "fused_pre_red",
+        "fused_compact_prompts",
+        "wall_optimizations",
+        "pre_red_fast_tests",
+        "review_min_conflicts",
+        "review_min_resolved_hunks",
+        "pre_red_wall_minutes",
+        "triage_wall_minutes",
+        "triage_max_iterations",
+        "resolution_wall_minutes",
+        "review_wall_minutes",
+        "phase_4b_wall_minutes",
+        "aux_wall_minutes",
+        "phase_4b_max_iterations",
+        "phase_4b_wrapup_at",
+        "tool_read_cap",
+        "tool_bash_cap",
+        "context_prune_tokens",
+        "context_keep_tokens",
+        "pre_red_attempts",
+        "resolution_max_iterations",
+        "resolution_wrapup_at",
+        "resolution_idle_turns",
+        "review_max_iterations",
+        "review_wrapup_at",
+        "review_idle_turns",
+        "resolution_effort",
+        "triage_effort",
+        "phase_4b_model",
+        "partial_success_skip_ratio",
+        "cluster_max_net_lines",
+        "cluster_max_files",
+        "cluster_max_commits",
+        "batch_conflicting_commits",
+        "file_check_command",
+        "profile",
+        "auto_discover_tests",
+    }
+    for name, preset in PROFILES.items():
+        unknown = set(preset) - recognized
+        assert not unknown, f"{name} profile carries unknown keys: {unknown}"
+
+
+def test_full_profile_restricts_deterministic_lane_to_verbatim():
+    from auto_bug_fix.profiles import PROFILES
+
+    # full is the control arm: only byte-identical ports skip the session.
+    assert PROFILES["full"]["pre_red_fast_tests"] is False

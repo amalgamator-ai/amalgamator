@@ -75,6 +75,10 @@ class BugFixConfig:
     evidence_checks: bool = True  # token audit + substitution mining + follow-up scan
     post_resolution_check: bool = True  # Phase 3a.1 verification agent
     blind_review: bool = True  # Phase 3a.2 triage-blind review agent
+    # Behaviour profile resolved by the loader ("quick"/"full", "" = none);
+    # explicit advanced keys override the preset.
+    profile: str = ""
+    profile_version: int = 0
     # Collapse conflict resolution, build/test, regeneration, and Phase 3b into
     # one agent session. 3a.2 still runs as a separate blind review; the
     # deterministic 3a.1 post-passes are skipped. Phase 4 verification runs.
@@ -85,6 +89,36 @@ class BugFixConfig:
     # Omit the full fix diff from fused prompts; the agent fetches per-file
     # bytes with `git show <fix> -- <file>`.
     fused_compact_prompts: bool = False
+    # Wall-time tool mode for the LiteLLM loop (patch/edit/batch/run_checks);
+    # off keeps requests byte-identical to the control behaviour.
+    wall_optimizations: bool = False
+    # Deterministic test port when the per-file patch applies cleanly;
+    # verbatim ports always take the fast path.
+    pre_red_fast_tests: bool = True
+    # 3a.2 runs only above this many conflicted files or resolved hunks —
+    # file count alone misses one file carrying the whole port. 0 reviews
+    # every resolution.
+    review_min_conflicts: int = 0
+    review_min_resolved_hunks: int = 0
+    # Per-session wall budgets (minutes) for phases that can run away: a
+    # wrap-up request, then a stop. None disables the cap.
+    pre_red_wall_minutes: int | None = 25
+    triage_wall_minutes: int | None = 25
+    triage_max_iterations: int | None = 80
+    resolution_wall_minutes: int | None = 90
+    # Resolution effort override; empty inherits ``claude.effort``.
+    resolution_effort: str = ""
+    review_wall_minutes: int | None = 20
+    phase_4b_wall_minutes: int | None = 90
+    # 4b turn cap: a loop that has not converged by then is not going to
+    # (measured: 592 turns for a port the judge still rated wrong).
+    phase_4b_max_iterations: int | None = 450
+    # Ask for the result file before the hard stop, so a capped loop still
+    # reports honestly.
+    phase_4b_wrapup_at: int | None = 400
+    # Budget for the bounded single-purpose sessions (cluster plan/repair,
+    # test port, build-error recovery, post-resolution check).
+    aux_wall_minutes: int | None = 25
     # Tool output caps for the agent loop (None = context-derived defaults).
     tool_read_cap: int | None = None
     tool_bash_cap: int | None = None
