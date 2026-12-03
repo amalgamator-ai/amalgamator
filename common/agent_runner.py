@@ -1040,6 +1040,11 @@ def _execute_tool(
             return f"Error: unknown tool '{name}'"
     except KeyError as e:
         return f"Error: missing required argument {e} for tool '{name}'. Expected args: {_expected_args(name)}"
+    except Exception as e:
+        # A malformed model-supplied argument must not abort the whole session:
+        # the model gets an actionable error and can retry.
+        log.warning("Tool %r failed: %s", name, e)
+        return f"Error: tool '{name}' failed: {e}"
 
 
 def _expected_args(name: str) -> str:
@@ -1063,10 +1068,12 @@ class PathConfinement:
     touch paths inside ``root`` — the session working directory, which is the
     disposable worktree in backport runs — plus the exact paths declared in
     ``extra_paths`` (out-of-tree artifacts a phase explicitly hands the
-    session, such as the fused sessions' report files). Symlinks are resolved
-    before the check, so a link created inside the root cannot smuggle a path
-    outside it. Writes additionally refuse any path with a ``.git`` component:
-    hooks and config there execute with the pipeline's own git calls.
+    session, such as the fused sessions' report files). ``extra_paths`` are
+    exact file paths, not directories. Symlinks are resolved before the check,
+    so a link created inside the root cannot smuggle a path outside it. Writes
+    additionally refuse any path with a ``.git`` component (case-insensitively,
+    since macOS/Windows filesystems fold case): hooks and config there execute
+    with the pipeline's own git calls.
 
     ``bash`` is deliberately not confined by this layer; it is the explicitly
     granted command channel (``run_checks`` is its compact build/test form).
@@ -1119,7 +1126,7 @@ def _confined_path(
     inside = resolved == root or resolved.is_relative_to(root)
     if not inside and resolved not in active.extra_paths:
         declared = (
-            " This session may also write only these declared artifact paths: "
+            " This session may also use only these declared artifact paths: "
             + ", ".join(sorted(str(p) for p in active.extra_paths))
             if active.extra_paths
             else ""
@@ -1128,7 +1135,7 @@ def _confined_path(
             f"Error: '{path}' resolves to {resolved}, outside the session "
             f"worktree {root}.{declared} Use a path relative to the worktree."
         )
-    if write and ".git" in resolved.parts:
+    if write and any(part.lower() == ".git" for part in resolved.parts):
         return (
             f"Error: refusing the write to '{path}': a '.git' path component "
             "is git metadata (hooks and config there execute with the "
@@ -1136,6 +1143,21 @@ def _confined_path(
             "instead."
         )
     return resolved
+
+
+# Git's quote.c escape table, so a quoted header decodes to the same bytes
+# git will apply.
+_QUOTED_PATH_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
 
 
 def _unquote_diff_path(token: str) -> str:
@@ -1149,20 +1171,13 @@ def _unquote_diff_path(token: str) -> str:
         ch = body[i]
         if ch == "\\" and i + 1 < len(body):
             nxt = body[i + 1]
-            if nxt in ("\\", '"'):
-                out.append(nxt)
+            if nxt in _QUOTED_PATH_ESCAPES:
+                out.append(_QUOTED_PATH_ESCAPES[nxt])
                 i += 2
                 continue
-            if nxt == "n":
-                out.append("\n")
-                i += 2
-                continue
-            if nxt == "t":
-                out.append("\t")
-                i += 2
-                continue
-            if i + 4 <= len(body) and body[i + 1 : i + 4].isdigit():
-                out.append(chr(int(body[i + 1 : i + 4], 8)))
+            octal = body[i + 1 : i + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(chr(int(octal, 8)))
                 i += 4
                 continue
         out.append(ch)
@@ -1174,17 +1189,22 @@ def _patch_candidate_paths(patch: str) -> list[str]:
     """Extract every path a ``git apply`` of *patch* could touch.
 
     ``---``/``+++`` header lines carry every content change; ``diff --git``
-    lines additionally cover mode-only changes. Quoted exotic paths that do
-    not split cleanly are skipped — their content lines still validate.
-    ``/dev/null`` markers are not paths.
+    lines additionally cover mode-only changes. Header-like lines are only
+    parsed in a file's header region: a hunk's added/removed lines can
+    themselves begin with ``+++``/``---``, and a binary payload can begin with
+    either, so those sections are skipped. ``/dev/null`` markers are not paths.
+
+    A multi-file plain unified diff (no ``diff --git``) only validates its
+    first file's headers; git's own ``..``/absolute/``.git`` rejection backstops
+    the rest.
     """
     paths: list[str] = []
+    # "header" before a file's first hunk, then "hunk" or "binary" until the
+    # next ``diff --git`` section.
+    section = "header"
     for line in patch.splitlines():
-        if line.startswith("--- ") or line.startswith("+++ "):
-            token = _unquote_diff_path(line[4:].split("\t")[0].strip())
-            if token and token != "/dev/null":
-                paths.append(token)
-        elif line.startswith("diff --git "):
+        if line.startswith("diff --git "):
+            section = "header"
             rest = line[len("diff --git ") :].strip()
             if " b/" in rest:
                 left, right = rest.split(" b/", 1)
@@ -1192,6 +1212,21 @@ def _patch_candidate_paths(patch: str) -> list[str]:
                     token = _unquote_diff_path(token.strip())
                     if token and token != "/dev/null":
                         paths.append(token)
+            continue
+        if line.startswith("GIT binary patch"):
+            section = "binary"
+            continue
+        if section == "binary":
+            continue
+        if line.startswith("@@"):
+            section = "hunk"
+            continue
+        if section == "hunk":
+            continue
+        if line.startswith("--- ") or line.startswith("+++ "):
+            token = _unquote_diff_path(line[4:].split("\t")[0].strip())
+            if token and token != "/dev/null":
+                paths.append(token)
     return paths
 
 
@@ -1204,8 +1239,11 @@ def _patch_path_violation(
 
     Both git-apply attempts matter: the ladder runs default ``-p1`` (one
     leading path component stripped) and a ``-p0`` fallback, so a patch is
-    rejected when *either* interpretation resolves outside the root. git's
-    own working-area check backstops mode-only diffs this parser skips.
+    rejected when *either* interpretation resolves outside the root. Writes
+    also refuse ``.git`` components case-insensitively, matching the
+    per-file tools even though ``git apply`` independently rejects such
+    paths. git's own working-area check backstops mode-only diffs this parser
+    skips.
     """
     if confinement is not None and not confinement.enabled:
         return None
@@ -1217,18 +1255,22 @@ def _patch_path_violation(
             candidates.append(raw.split("/", 1)[1])
         for candidate in candidates:
             probe = Path(candidate)
-            if probe.is_absolute():
-                return (
-                    f"Error: patch touches the absolute path '{candidate}', "
-                    "which is outside the session worktree. Use paths "
-                    f"relative to the worktree root ({root})."
-                )
-            resolved = (root / probe).resolve(strict=False)
+            resolved = (
+                probe.resolve(strict=False)
+                if probe.is_absolute()
+                else (root / probe).resolve(strict=False)
+            )
             if not (resolved == root or resolved.is_relative_to(root)):
                 return (
                     f"Error: patch path '{candidate}' resolves to {resolved}, "
                     f"outside the session worktree {root}. Use paths relative "
                     "to the worktree root."
+                )
+            if any(part.lower() == ".git" for part in resolved.parts):
+                return (
+                    f"Error: refusing the patch path '{candidate}': a '.git' "
+                    "path component is git metadata (hooks and config there "
+                    "execute with the pipeline's own git calls)."
                 )
     return None
 
@@ -1520,13 +1562,25 @@ def _tool_run_checks(
     timeout: int = DEFAULT_BASH_TIMEOUT,
     max_chars: int = 30_000,
 ) -> str:
-    """Run build/test commands; return compact summaries and log paths."""
+    """Run build/test commands; return compact summaries and log paths.
+
+    Logs live in ``<cwd>/.amalgamator-checks/`` so the path-confined
+    ``read_file`` can open the path this tool advertises. The backport
+    worktree excludes that directory from leftover staging.
+    """
     if isinstance(commands, str):
         commands = [commands]
     if not isinstance(commands, list) or not commands:
         return "Error: commands must be a non-empty array of strings"
     commands = [str(c) for c in commands][:10]
-    log_dir = Path(tempfile.mkdtemp(prefix="amalgamator-checks-"))
+    try:
+        checks_root = Path(cwd) / ".amalgamator-checks"
+        checks_root.mkdir(parents=True, exist_ok=True)
+        log_dir = Path(tempfile.mkdtemp(prefix="run-", dir=checks_root))
+    except OSError:
+        # A read-only cwd (or a GPU output dir) still gets the best-effort
+        # log; only the confined read-back is lost.
+        log_dir = Path(tempfile.mkdtemp(prefix="amalgamator-checks-"))
     slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", label.strip())[:60] or "checks"
     report: list[str] = []
     for i, command in enumerate(commands, 1):

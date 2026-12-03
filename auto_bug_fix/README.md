@@ -173,7 +173,8 @@ boundary a session gets a wrap-up request, a short grace, and an
 - `wall_optimizations: true` — request-side tool mode for the bounded
   single-purpose sessions (4b and the aux phases; LiteLLM loop only): adds
   `apply_patch`, `edit_file`, `batch` and `run_checks` (compact exit code,
-  error lines, log tail and log path outside the repo), and collapses a
+  error lines, log tail and a git-excluded log path under
+  `.amalgamator-checks/`), and collapses a
   byte-identical repeated tool result to an "unchanged" marker. It is not
   offered during resolution: a measured A/B raised containerd's resolution from
   203 s / 0.97 M tokens (39 turns) to 297–327 s / 1.6–2.0 M (60 turns).
@@ -572,13 +573,18 @@ agent loop's file tools — `read_file`, `write_file`, `edit_file` and
 `apply_patch` — to the session worktree. Paths are resolved before the
 check, so `..` traversal, absolute paths outside the root, and symlinks
 that leave the worktree are rejected with an error the model can act on.
-Writes additionally refuse any path with a `.git` component: hooks and
-config there execute with the pipeline's own git calls. The fused pre-RED
-and fused resolution sessions declare their out-of-tree result/report
-files, which are the only paths outside the worktree those tools may
-write. Result files the prompts place inside the worktree
-(`semantic_triage.json`, `red_triage.json`, the Phase 4b markers, the
-test-port manifest) are unaffected.
+Writes additionally refuse any path with a `.git` component (matched
+case-insensitively, since macOS/Windows filesystems fold case): hooks and
+config there execute with the pipeline's own git calls. `apply_patch`
+validates every path its diff headers can touch, including hunk-aware
+parsing so added lines that begin `+++`/`---` are not mistaken for
+headers. The fused pre-RED and fused resolution sessions declare their
+out-of-tree result/report files as exact paths, the only names outside
+the worktree those tools may write. Result files the prompts place inside
+the worktree (`semantic_triage.json`, `red_triage.json`, the Phase 4b
+markers, the test-port manifest) are unaffected, and `run_checks` keeps
+its logs under `<worktree>/.amalgamator-checks/` (git-excluded) so a
+confined `read_file` can open the log path the tool advertises.
 
 Two channels are deliberately out of scope: the `bash` tool stays the
 granted command channel (build/test and git plumbing run there), and the

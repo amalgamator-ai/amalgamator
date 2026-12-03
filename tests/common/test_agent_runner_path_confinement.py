@@ -11,8 +11,12 @@ out of scope: it is the granted command channel, bounded separately.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
+import pytest
+
+from common import agent_runner
 from common.agent_runner import (
     PathConfinement,
     _execute_tool,
@@ -20,6 +24,7 @@ from common.agent_runner import (
     _tool_batch,
     _tool_edit_file,
     _tool_read_file,
+    _tool_run_checks,
     _tool_write_file,
 )
 
@@ -243,3 +248,86 @@ def test_confinement_error_names_the_boundary(tmp_path) -> None:
     error = _tool_read_file("../outside/secret.txt", str(root))
     assert str(root.resolve()) in error
     assert "Use a path relative to the worktree" in error
+
+
+def test_write_refuses_git_metadata_case_insensitively(tmp_path) -> None:
+    """`.GIT` folds to `.git` on macOS/Windows; the refusal must too."""
+    root = _worktree(tmp_path)
+    git_dir = root / ".git"
+    (git_dir / "hooks").mkdir(parents=True)
+
+    out = _tool_write_file(".GIT/hooks/pre-commit", "#!/bin/sh\n", str(root))
+    assert out.startswith("Error:")
+    assert ".git" in out
+    assert not (git_dir / "hooks" / "pre-commit").exists()
+
+
+def test_apply_patch_refuses_git_metadata(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    (root / ".git").mkdir()
+    patch = "--- a/.git/config\n+++ b/.git/config\n@@ -0,0 +1 @@\n+x\n"
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Error:")
+    assert ".git" in out
+
+
+def test_malformed_octal_escape_is_an_error_not_a_crash(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    patch = '--- "a/\\999"\n+++ "b/\\999"\n@@ -1 +1 @@\n-x\n+y\n'
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Error:")
+
+
+def test_execute_tool_returns_an_error_when_a_tool_raises(
+    monkeypatch, tmp_path
+) -> None:
+    root = _worktree(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(agent_runner, "_tool_apply_patch", boom)
+    out = _execute_tool(
+        "apply_patch", {"patch": "x"}, str(root), wall_optimizations=True
+    )
+    assert out.startswith("Error:")
+    assert "unexpected" in out
+
+
+def test_apply_patch_ignores_header_lookalikes_inside_hunks(tmp_path) -> None:
+    """An added line may itself start with `++ `; that is not a header."""
+    root = _worktree(tmp_path)
+    (root / "doc.txt").write_text("alpha\n")
+    patch = (
+        "diff --git a/doc.txt b/doc.txt\n"
+        "--- a/doc.txt\n"
+        "+++ b/doc.txt\n"
+        "@@ -1 +1,2 @@\n"
+        " alpha\n"
+        "+++ /etc/passwd\n"
+    )
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Patch applied")
+    assert (root / "doc.txt").read_text() == "alpha\n++ /etc/passwd\n"
+
+
+def test_run_checks_logs_are_readable_under_confinement(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    out = _tool_run_checks(["echo hello"], str(root))
+    match = re.search(r"full log: (\S+)", out)
+    assert match, out
+    log_path = Path(match.group(1))
+    assert log_path.resolve().is_relative_to(root.resolve())
+    assert "hello" in _tool_read_file(str(log_path), str(root))
+
+
+@pytest.mark.parametrize(
+    "token,expected",
+    [
+        ('"a/\\377"', "a/ÿ"),
+        ('"a/\\8"', "a/\\8"),
+        ('"a/\\r"', "a/\r"),
+    ],
+)
+def test_unquote_diff_path_handles_escapes(token: str, expected: str) -> None:
+    assert agent_runner._unquote_diff_path(token) == expected

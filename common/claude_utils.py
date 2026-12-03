@@ -144,6 +144,8 @@ class ClaudeConfig:
     # (BugFixConfig.tool_path_confinement). The Claude Agent SDK path
     # enforces its own tool permissions instead.
     tool_path_confinement: bool = False
+    # Exact out-of-worktree artifact files the file tools may touch (absolute
+    # paths); the agent loop resolves them before enforcing the boundary.
     tool_extra_paths: list[str] | None = None
 
     def __post_init__(self):

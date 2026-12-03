@@ -102,7 +102,8 @@ def _phase_config(
     pipeline phases. *wall_minutes* bounds the session; None inherits the
     parent's value. *tool_extra_paths* declares out-of-worktree artifact
     paths (e.g. fused report files) the session's file tools may write;
-    everything else stays confined to the worktree.
+    everything else stays confined to the worktree. Pass absolute paths:
+    the agent loop resolves them against the process cwd.
     """
     effective_profile = profile or claude_config.profile
     effective_model = model or (profile.model if profile else claude_config.model)
