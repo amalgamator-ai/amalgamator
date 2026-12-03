@@ -136,6 +136,15 @@ class ClaudeConfig:
     max_wall_seconds: int | None = None
     # Wall-time tool mode (see BugFixConfig.wall_optimizations).
     wall_optimizations: bool = False
+    # Path confinement for the generic loop's file tools (read_file,
+    # write_file, edit_file, apply_patch): only paths inside the session cwd
+    # plus these declared absolute paths may be touched, and writes never
+    # touch .git metadata. Off by default so pipelines that predate the
+    # field keep their behavior; the backport pipeline turns it on
+    # (BugFixConfig.tool_path_confinement). The Claude Agent SDK path
+    # enforces its own tool permissions instead.
+    tool_path_confinement: bool = False
+    tool_extra_paths: list[str] | None = None
 
     def __post_init__(self):
         if self.profile:

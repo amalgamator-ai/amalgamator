@@ -105,6 +105,13 @@ uv run pytest tests/auto_bug_fix/test_sdk_profiles.py -k subprocess_transport_sm
   Pipeline-specific `claude_utils.py` modules specialize personas and re-export
   shared types. Preserve public exports, including
   `common.llm_client.is_claude_model`; an explicit `name as name` may be intentional.
+- The generic loop's file tools (`read_file`, `write_file`, `edit_file`,
+  `apply_patch` in `common.agent_runner`) are path-confined to the session cwd
+  plus phase-declared extra paths (`PathConfinement`), with `.git` writes
+  refused; `bash` and the Claude Agent SDK's own tools remain separate
+  channels. `auto_bug_fix` enables confinement by default
+  (`advanced.tool_path_confinement`); pipelines that predate the field keep the
+  legacy resolution until they opt in.
 - Backporting and scanning use `common.model_registry.ModelProfile` and
   `models.yaml`. Selection is explicit `--models`, then a registry beside the
   case, then `~/.config/amalgamator/models.yaml`; registries are not merged.

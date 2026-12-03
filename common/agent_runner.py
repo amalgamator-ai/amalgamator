@@ -983,14 +983,19 @@ def _execute_tool(
     bash_cap: int = 30_000,
     wall_optimizations: bool = False,
     allowed_names: set[str] | None = None,
+    confinement: PathConfinement | None = None,
 ) -> str:
     """Execute a single tool call and return the result as a string."""
     arguments = _normalize_args(name, arguments)
     try:
         if name == "read_file":
-            return _tool_read_file(arguments["path"], cwd, max_chars=read_cap)
+            return _tool_read_file(
+                arguments["path"], cwd, max_chars=read_cap, confinement=confinement
+            )
         elif name == "write_file":
-            return _tool_write_file(arguments["path"], arguments["content"], cwd)
+            return _tool_write_file(
+                arguments["path"], arguments["content"], cwd, confinement=confinement
+            )
         elif name == "bash":
             commands = arguments.get("commands")
             if isinstance(commands, list) and commands:
@@ -1004,13 +1009,14 @@ def _execute_tool(
                 arguments["command"], cwd, timeout=bash_timeout, max_chars=bash_cap
             )
         elif name == "apply_patch" and wall_optimizations:
-            return _tool_apply_patch(arguments["patch"], cwd)
+            return _tool_apply_patch(arguments["patch"], cwd, confinement=confinement)
         elif name == "edit_file" and wall_optimizations:
             return _tool_edit_file(
                 arguments["path"],
                 arguments["old_string"],
                 arguments["new_string"],
                 cwd,
+                confinement=confinement,
             )
         elif name == "batch" and wall_optimizations:
             return _tool_batch(
@@ -1020,6 +1026,7 @@ def _execute_tool(
                 read_cap=read_cap,
                 bash_cap=bash_cap,
                 allowed_names=allowed_names,
+                confinement=confinement,
             )
         elif name == "run_checks" and wall_optimizations:
             return _tool_run_checks(
@@ -1048,8 +1055,194 @@ def _expected_args(name: str) -> str:
     return specs.get(name, "unknown")
 
 
-def _tool_read_file(path: str, cwd: str, max_chars: int = 50_000) -> str:
-    resolved = Path(path) if Path(path).is_absolute() else Path(cwd) / path
+@dataclass(frozen=True)
+class PathConfinement:
+    """Boundary for the generic loop's file tools.
+
+    ``read_file``, ``write_file``, ``edit_file`` and ``apply_patch`` may only
+    touch paths inside ``root`` — the session working directory, which is the
+    disposable worktree in backport runs — plus the exact paths declared in
+    ``extra_paths`` (out-of-tree artifacts a phase explicitly hands the
+    session, such as the fused sessions' report files). Symlinks are resolved
+    before the check, so a link created inside the root cannot smuggle a path
+    outside it. Writes additionally refuse any path with a ``.git`` component:
+    hooks and config there execute with the pipeline's own git calls.
+
+    ``bash`` is deliberately not confined by this layer; it is the explicitly
+    granted command channel (``run_checks`` is its compact build/test form).
+    The Claude Agent SDK path is likewise untouched — its Read/Write tools
+    run under the SDK's own permission system.
+    """
+
+    root: Path
+    extra_paths: frozenset[Path] = frozenset()
+    enabled: bool = True
+
+
+def _default_confinement(cwd: str) -> PathConfinement:
+    """Confinement used when a caller passes none: the session cwd as root."""
+    return PathConfinement(root=Path(cwd or ".").resolve())
+
+
+def _confined_path(
+    path: str,
+    cwd: str,
+    confinement: PathConfinement | None,
+    *,
+    write: bool,
+) -> Path | str:
+    """Resolve *path* for a file tool, enforcing *confinement*.
+
+    Returns the resolved path to use, or an error-message string the model
+    can act on. ``None`` means the safe default (:func:`_default_confinement`).
+    A disabled confinement keeps the legacy unconfined resolution so runs can
+    ablate the boundary (``advanced.tool_path_confinement: false``).
+    """
+    if not isinstance(path, str) or not path:
+        return "Error: path must be a non-empty string"
+    raw = Path(path)
+    if confinement is not None and not confinement.enabled:
+        return raw if raw.is_absolute() else Path(cwd) / raw
+    active = confinement or _default_confinement(cwd)
+    root = active.root
+    resolved = raw if raw.is_absolute() else root / raw
+    try:
+        # strict=False: writes may target not-yet-existing files. Resolution
+        # follows symlinks in the existing prefix, which is exactly the
+        # escape this check exists to catch.
+        resolved = resolved.resolve(strict=False)
+    except OSError:
+        return (
+            f"Error: cannot resolve '{path}' inside the session worktree "
+            f"{root}; use a path relative to the worktree."
+        )
+    inside = resolved == root or resolved.is_relative_to(root)
+    if not inside and resolved not in active.extra_paths:
+        declared = (
+            " This session may also write only these declared artifact paths: "
+            + ", ".join(sorted(str(p) for p in active.extra_paths))
+            if active.extra_paths
+            else ""
+        )
+        return (
+            f"Error: '{path}' resolves to {resolved}, outside the session "
+            f"worktree {root}.{declared} Use a path relative to the worktree."
+        )
+    if write and ".git" in resolved.parts:
+        return (
+            f"Error: refusing the write to '{path}': a '.git' path component "
+            "is git metadata (hooks and config there execute with the "
+            "pipeline's own git calls). Edit tracked files in the worktree "
+            "instead."
+        )
+    return resolved
+
+
+def _unquote_diff_path(token: str) -> str:
+    """Undo git's C-style quoting of unusual paths in diff headers."""
+    if len(token) < 2 or not (token.startswith('"') and token.endswith('"')):
+        return token
+    body = token[1:-1]
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in ("\\", '"'):
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "t":
+                out.append("\t")
+                i += 2
+                continue
+            if i + 4 <= len(body) and body[i + 1 : i + 4].isdigit():
+                out.append(chr(int(body[i + 1 : i + 4], 8)))
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _patch_candidate_paths(patch: str) -> list[str]:
+    """Extract every path a ``git apply`` of *patch* could touch.
+
+    ``---``/``+++`` header lines carry every content change; ``diff --git``
+    lines additionally cover mode-only changes. Quoted exotic paths that do
+    not split cleanly are skipped — their content lines still validate.
+    ``/dev/null`` markers are not paths.
+    """
+    paths: list[str] = []
+    for line in patch.splitlines():
+        if line.startswith("--- ") or line.startswith("+++ "):
+            token = _unquote_diff_path(line[4:].split("\t")[0].strip())
+            if token and token != "/dev/null":
+                paths.append(token)
+        elif line.startswith("diff --git "):
+            rest = line[len("diff --git ") :].strip()
+            if " b/" in rest:
+                left, right = rest.split(" b/", 1)
+                for token in (left[2:] if left.startswith("a/") else left, right):
+                    token = _unquote_diff_path(token.strip())
+                    if token and token != "/dev/null":
+                        paths.append(token)
+    return paths
+
+
+def _patch_path_violation(
+    patch: str,
+    cwd: str,
+    confinement: PathConfinement | None,
+) -> str | None:
+    """Error message when applying *patch* would escape the boundary.
+
+    Both git-apply attempts matter: the ladder runs default ``-p1`` (one
+    leading path component stripped) and a ``-p0`` fallback, so a patch is
+    rejected when *either* interpretation resolves outside the root. git's
+    own working-area check backstops mode-only diffs this parser skips.
+    """
+    if confinement is not None and not confinement.enabled:
+        return None
+    active = confinement or _default_confinement(cwd)
+    root = active.root
+    for raw in _patch_candidate_paths(patch):
+        candidates = [raw]
+        if "/" in raw:
+            candidates.append(raw.split("/", 1)[1])
+        for candidate in candidates:
+            probe = Path(candidate)
+            if probe.is_absolute():
+                return (
+                    f"Error: patch touches the absolute path '{candidate}', "
+                    "which is outside the session worktree. Use paths "
+                    f"relative to the worktree root ({root})."
+                )
+            resolved = (root / probe).resolve(strict=False)
+            if not (resolved == root or resolved.is_relative_to(root)):
+                return (
+                    f"Error: patch path '{candidate}' resolves to {resolved}, "
+                    f"outside the session worktree {root}. Use paths relative "
+                    "to the worktree root."
+                )
+    return None
+
+
+def _tool_read_file(
+    path: str,
+    cwd: str,
+    max_chars: int = 50_000,
+    *,
+    confinement: PathConfinement | None = None,
+) -> str:
+    resolved = _confined_path(path, cwd, confinement, write=False)
+    if isinstance(resolved, str):
+        return resolved
     try:
         content = resolved.read_text(errors="replace")
         if len(content) > max_chars:
@@ -1062,8 +1255,16 @@ def _tool_read_file(path: str, cwd: str, max_chars: int = 50_000) -> str:
         return f"Error reading {resolved}: {e}"
 
 
-def _tool_write_file(path: str, content: str, cwd: str) -> str:
-    resolved = Path(path) if Path(path).is_absolute() else Path(cwd) / path
+def _tool_write_file(
+    path: str,
+    content: str,
+    cwd: str,
+    *,
+    confinement: PathConfinement | None = None,
+) -> str:
+    resolved = _confined_path(path, cwd, confinement, write=True)
+    if isinstance(resolved, str):
+        return resolved
     try:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content)
@@ -1152,10 +1353,18 @@ def _tool_bash_many(
 # ── Wall-time tools ─────────────────────────────────────────────────────────
 
 
-def _tool_apply_patch(patch: str, cwd: str) -> str:
+def _tool_apply_patch(
+    patch: str,
+    cwd: str,
+    *,
+    confinement: PathConfinement | None = None,
+) -> str:
     """Apply a unified diff with ``git apply``, falling back to ``patch``."""
     if not patch.strip():
         return "Error: empty patch"
+    violation = _patch_path_violation(patch, cwd, confinement)
+    if violation:
+        return violation
     # ``--3way`` is deliberately absent: on conflict it writes conflict markers
     # into the tree and still fails, which would corrupt the worktree between
     # the ladder's attempts. ``patch`` is absent too (it can leave .rej/.orig
@@ -1190,9 +1399,18 @@ def _tool_apply_patch(patch: str, cwd: str) -> str:
     )
 
 
-def _tool_edit_file(path: str, old_string: str, new_string: str, cwd: str) -> str:
+def _tool_edit_file(
+    path: str,
+    old_string: str,
+    new_string: str,
+    cwd: str,
+    *,
+    confinement: PathConfinement | None = None,
+) -> str:
     """Replace one exact occurrence of *old_string* in *path*."""
-    resolved = Path(path) if Path(path).is_absolute() else Path(cwd) / path
+    resolved = _confined_path(path, cwd, confinement, write=True)
+    if isinstance(resolved, str):
+        return resolved
     if not old_string:
         return "Error: old_string is empty; use write_file for a full rewrite"
     old_bytes = old_string.encode("utf-8")
@@ -1233,6 +1451,7 @@ def _tool_batch(
     read_cap: int = 50_000,
     bash_cap: int = 30_000,
     allowed_names: set[str] | None = None,
+    confinement: PathConfinement | None = None,
 ) -> str:
     """Execute several tool calls in one turn, returning labelled results."""
     if isinstance(actions, str):
@@ -1276,6 +1495,7 @@ def _tool_batch(
             bash_cap=bash_cap,
             wall_optimizations=True,
             allowed_names=allowed_names,
+            confinement=confinement,
         )
         if len(out) > _BATCH_RESULT_CHARS:
             out = (
@@ -1533,6 +1753,8 @@ class LiteLLMAgentRunner(AgentRunner):
                 idle_turns=getattr(config, "idle_turns", None),
                 max_wall_seconds=getattr(config, "max_wall_seconds", None),
                 wall_optimizations=getattr(config, "wall_optimizations", False),
+                tool_path_confinement=getattr(config, "tool_path_confinement", False),
+                tool_extra_paths=getattr(config, "tool_extra_paths", None),
             )
             timing.name = step.name
 
@@ -1580,6 +1802,8 @@ class LiteLLMAgentRunner(AgentRunner):
         idle_turns: int | None = None,
         max_wall_seconds: int | None = None,
         wall_optimizations: bool = False,
+        tool_path_confinement: bool = True,
+        tool_extra_paths: list[str] | None = None,
     ) -> StepTiming:
         """Core tool-use loop: prompt -> tool calls -> execute -> repeat.
 
@@ -1587,6 +1811,9 @@ class LiteLLMAgentRunner(AgentRunner):
         params) comes from it instead of the module-level globals.
         *xml_tool_fallback* is an explicit provider compatibility mode;
         when false, XML-looking assistant text is never executed.
+        *tool_path_confinement* bounds the file tools to the session cwd
+        plus *tool_extra_paths* (see :class:`PathConfinement`); ``bash``
+        stays the granted command channel either way.
 
         Includes:
         - Duplicate-call detection to break out of loops.
@@ -1645,6 +1872,26 @@ class LiteLLMAgentRunner(AgentRunner):
         tools = _filter_tools(allowed_tools, wall_optimizations)
         allowed_names = {t["function"]["name"] for t in tools}
         effective_timeout = bash_timeout or DEFAULT_BASH_TIMEOUT
+
+        confinement = PathConfinement(
+            root=Path(cwd or ".").resolve(),
+            extra_paths=frozenset(
+                Path(p).expanduser().resolve() for p in (tool_extra_paths or [])
+            ),
+            enabled=tool_path_confinement,
+        )
+        if confinement.enabled:
+            log.info(
+                "File tools confined to %s%s",
+                confinement.root,
+                (
+                    f" (+{len(confinement.extra_paths)} declared artifact path(s))"
+                    if confinement.extra_paths
+                    else ""
+                ),
+            )
+        else:
+            log.info("File tool path confinement disabled for this session")
 
         if wall_optimizations:
             system_prompt = (system_prompt.rstrip() + WALL_SYSTEM_SUFFIX) or (
@@ -1945,6 +2192,7 @@ class LiteLLMAgentRunner(AgentRunner):
                         bash_cap=bash_cap,
                         wall_optimizations=wall_optimizations,
                         allowed_names=allowed_names,
+                        confinement=confinement,
                     )
                     if wall_optimizations:
                         result = _dedup_tool_result(
@@ -2020,6 +2268,7 @@ class LiteLLMAgentRunner(AgentRunner):
                     bash_cap=bash_cap,
                     wall_optimizations=wall_optimizations,
                     allowed_names=allowed_names,
+                    confinement=confinement,
                 )
                 if wall_optimizations:
                     result = _dedup_tool_result(

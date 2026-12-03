@@ -91,6 +91,7 @@ def _phase_config(
     wrapup_at: int | None = None,
     idle_turns: int | None = None,
     wall_optimizations: bool | None = None,
+    tool_extra_paths: list[str] | None = None,
 ) -> BugFixClaudeConfig:
     """Create a per-phase ClaudeConfig that inherits transport settings.
 
@@ -99,7 +100,9 @@ def _phase_config(
     Copies ``command_timeout`` and ``context_length`` from the parent
     config so that context window management stays active across all
     pipeline phases. *wall_minutes* bounds the session; None inherits the
-    parent's value.
+    parent's value. *tool_extra_paths* declares out-of-worktree artifact
+    paths (e.g. fused report files) the session's file tools may write;
+    everything else stays confined to the worktree.
     """
     effective_profile = profile or claude_config.profile
     effective_model = model or (profile.model if profile else claude_config.model)
@@ -135,6 +138,8 @@ def _phase_config(
             if wall_optimizations is not None
             else config.wall_optimizations
         ),
+        tool_path_confinement=config.tool_path_confinement,
+        tool_extra_paths=tool_extra_paths,
         max_wall_seconds=max_wall_seconds,
         max_iterations=max_iterations,
         wrapup_at=wrapup_at,
@@ -1719,8 +1724,14 @@ def _run_fused_session(
     wall_optimizations: bool | None = None,
     effort: str | None = None,
     profile: ModelProfile | None = None,
+    tool_extra_paths: list[str] | None = None,
 ) -> None:
-    """Run one fused agent session; always restore refs it may have moved."""
+    """Run one fused agent session; always restore refs it may have moved.
+
+    *tool_extra_paths* declares the out-of-worktree artifact paths (result
+    and report files) the session's file tools may write; with path
+    confinement on, everything else is worktree-only.
+    """
     session_config = _phase_config(
         claude_config,
         config,
@@ -1728,6 +1739,7 @@ def _run_fused_session(
         wall_optimizations=wall_optimizations,
         effort=effort,
         profile=profile,
+        tool_extra_paths=tool_extra_paths,
     )
     if max_iterations is not None or wrapup_at is not None or idle_turns is not None:
         session_config = replace(
@@ -2889,6 +2901,7 @@ def _run_fused_pre_red(
                 tracker,
                 wall_minutes=config.pre_red_wall_minutes,
                 wall_optimizations=False,
+                tool_extra_paths=[result_path, report_path],
             )
         except Exception as e:
             _discard_fused_session(repo, base_head)
@@ -6689,6 +6702,7 @@ def _run_fused_resolution(
         wall_optimizations=False,
         effort=_resolution_effort,
         profile=_resolution_profile,
+        tool_extra_paths=[report_path],
         wrapup_message=(
             "You have used many turns. Stop exploring and re-verifying. Make "
             "only essential edits, run the build and test once, commit, write "

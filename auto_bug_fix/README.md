@@ -525,6 +525,7 @@ advanced:
   evidence_checks: true          # token/provenance audits, dead-config, follow-up scan
   post_resolution_check: true    # Phase 3a.1 verification agent
   blind_review: true             # Phase 3a.2 triage-blind review agent
+  tool_path_confinement: true    # LiteLLM file tools stay inside the worktree
   timeout_minutes: 0             # per-command timeout; 0/unset = unlimited
   context_length: 128000          # optional token-window override for the LiteLLM runner
   max_build_test_retries: 3      # Phase 4a repair attempts
@@ -563,6 +564,28 @@ requested effort was actually applied. The tracker records two gates:
 `triage_effort` (the configured value — `low`, another level, or `inherit`) and
 `run_effort` (the effort every other phase uses), so an `inherit` setting can
 still be resolved after the run.
+
+### File-tool path confinement
+
+`advanced.tool_path_confinement: true` (the default) bounds the LiteLLM
+agent loop's file tools — `read_file`, `write_file`, `edit_file` and
+`apply_patch` — to the session worktree. Paths are resolved before the
+check, so `..` traversal, absolute paths outside the root, and symlinks
+that leave the worktree are rejected with an error the model can act on.
+Writes additionally refuse any path with a `.git` component: hooks and
+config there execute with the pipeline's own git calls. The fused pre-RED
+and fused resolution sessions declare their out-of-tree result/report
+files, which are the only paths outside the worktree those tools may
+write. Result files the prompts place inside the worktree
+(`semantic_triage.json`, `red_triage.json`, the Phase 4b markers, the
+test-port manifest) are unaffected.
+
+Two channels are deliberately out of scope: the `bash` tool stays the
+granted command channel (build/test and git plumbing run there), and the
+Claude Agent SDK path applies the SDK's own permission system to its
+Read/Write/Bash tools. GPU analysis and codegen sessions keep their
+previous behavior until they opt in; `advanced.tool_path_confinement:
+false` restores the unconfined resolution for A/B runs.
 
 ### Context and diff budgets
 

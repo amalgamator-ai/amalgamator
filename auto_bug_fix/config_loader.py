@@ -529,6 +529,7 @@ def parse_bug_fix_config(
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),
         wall_optimizations=bool(advanced.get("wall_optimizations", False)),
+        tool_path_confinement=bool(advanced.get("tool_path_confinement", True)),
         pre_red_fast_tests=bool(advanced.get("pre_red_fast_tests", True)),
         review_min_conflicts=max(0, int(advanced.get("review_min_conflicts", 0) or 0)),
         review_min_resolved_hunks=max(
