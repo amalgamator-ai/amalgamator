@@ -1069,8 +1069,10 @@ class PathConfinement:
     disposable worktree in backport runs — plus the exact paths declared in
     ``extra_paths`` (out-of-tree artifacts a phase explicitly hands the
     session, such as the fused sessions' report files). ``extra_paths`` are
-    exact file paths, not directories. Symlinks are resolved before the check,
-    so a link created inside the root cannot smuggle a path outside it. Writes
+    exact file paths, not directories, compared after resolution; pass
+    canonical spellings (a case-insensitive filesystem can otherwise make two
+    spellings compare unequal). Symlinks are resolved before the check, so a
+    link created inside the root cannot smuggle a path outside it. Writes
     additionally refuse any path with a ``.git`` component (case-insensitively,
     since macOS/Windows filesystems fold case): hooks and config there execute
     with the pipeline's own git calls.
@@ -1230,6 +1232,87 @@ def _patch_candidate_paths(patch: str) -> list[str]:
     return paths
 
 
+def _path_candidates(raw: str) -> list[str]:
+    """Both ladder interpretations of a patch path: ``-p0`` and ``-p1``."""
+    candidates = [raw]
+    if "/" in raw:
+        stripped = raw.split("/", 1)[1]
+        if stripped and stripped not in candidates:
+            candidates.append(stripped)
+    return candidates
+
+
+def _symlink_target_violation(patch: str, root: Path) -> str | None:
+    """Reject a patch-created symlink whose target leaves the worktree.
+
+    A ``new mode 120000`` hunk's body is the link target, not file content:
+    the path headers validate where the link sits, this validates where it
+    points. Relative targets resolve from the link's parent directory, as the
+    OS resolves them, and both the ``-p0`` and ``-p1`` link locations are
+    checked.
+    """
+    target_lines: list[str] = []
+    link_paths: list[str] = []
+    symlink = False
+    in_hunk = False
+
+    def check() -> str | None:
+        target = "\n".join(target_lines)
+        if not target or not link_paths:
+            return None
+        target_path = Path(target)
+        for candidate in link_paths:
+            link = Path(candidate)
+            if not link.is_absolute():
+                link = root / link
+            resolved = (
+                target_path.resolve(strict=False)
+                if target_path.is_absolute()
+                else (link.parent / target_path).resolve(strict=False)
+            )
+            if not (resolved == root or resolved.is_relative_to(root)):
+                return (
+                    f"Error: refusing the symlink '{candidate}' -> '{target}': "
+                    f"the target resolves to {resolved}, outside the session "
+                    f"worktree {root}."
+                )
+            if any(part.lower() == ".git" for part in resolved.parts):
+                return (
+                    f"Error: refusing the symlink '{candidate}' -> '{target}': "
+                    "a '.git' path component is git metadata."
+                )
+        return None
+
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            violation = check()
+            if violation:
+                return violation
+            target_lines = []
+            link_paths = []
+            symlink = False
+            in_hunk = False
+            continue
+        if line.startswith("new file mode ") or line.startswith("new mode "):
+            symlink = line.rsplit(None, 1)[-1] == "120000"
+            continue
+        if line.startswith("deleted file mode "):
+            symlink = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if in_hunk:
+            if symlink and line.startswith("+"):
+                target_lines.append(line[1:])
+            continue
+        if line.startswith("+++ "):
+            token = _unquote_diff_path(line[4:].split("\t")[0].strip())
+            if token and token != "/dev/null":
+                link_paths = _path_candidates(token)
+    return check()
+
+
 def _patch_path_violation(
     patch: str,
     cwd: str,
@@ -1250,10 +1333,7 @@ def _patch_path_violation(
     active = confinement or _default_confinement(cwd)
     root = active.root
     for raw in _patch_candidate_paths(patch):
-        candidates = [raw]
-        if "/" in raw:
-            candidates.append(raw.split("/", 1)[1])
-        for candidate in candidates:
+        for candidate in _path_candidates(raw):
             probe = Path(candidate)
             resolved = (
                 probe.resolve(strict=False)
@@ -1272,7 +1352,7 @@ def _patch_path_violation(
                     "path component is git metadata (hooks and config there "
                     "execute with the pipeline's own git calls)."
                 )
-    return None
+    return _symlink_target_violation(patch, root)
 
 
 def _tool_read_file(

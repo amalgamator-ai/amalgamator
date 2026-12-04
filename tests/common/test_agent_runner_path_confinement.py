@@ -12,6 +12,7 @@ out of scope: it is the granted command channel, bounded separately.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -331,3 +332,56 @@ def test_run_checks_logs_are_readable_under_confinement(tmp_path) -> None:
 )
 def test_unquote_diff_path_handles_escapes(token: str, expected: str) -> None:
     assert agent_runner._unquote_diff_path(token) == expected
+
+
+def _symlink_patch(link: str, target: str) -> str:
+    return (
+        f"diff --git a/{link} b/{link}\n"
+        "new file mode 120000\n"
+        "index 0000000..e69de29\n"
+        "--- /dev/null\n"
+        f"+++ b/{link}\n"
+        "@@ -0,0 +1 @@\n"
+        f"+{target}\n"
+        "\\ No newline at end of file\n"
+    )
+
+
+def test_apply_patch_refuses_escaping_symlink_target(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n")
+
+    for target in (str(outside), "/etc/passwd"):
+        out = _tool_apply_patch(_symlink_patch("evil_link", target), str(root))
+        assert out.startswith("Error:")
+        assert "symlink" in out
+        assert not (root / "evil_link").exists()
+
+    out = _tool_apply_patch(
+        _symlink_patch("sub/evil_link", "../../outside.txt"), str(root)
+    )
+    assert out.startswith("Error:")
+    assert "symlink" in out
+
+
+def test_apply_patch_refuses_symlink_into_git(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    (root / ".git").mkdir()
+
+    out = _tool_apply_patch(_symlink_patch("link", ".git/config"), str(root))
+    assert out.startswith("Error:")
+    assert "symlink" in out
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation needs extra privileges"
+)
+def test_apply_patch_allows_in_tree_symlink_target(tmp_path) -> None:
+    root = _worktree(tmp_path)
+
+    out = _tool_apply_patch(_symlink_patch("good_link", "src.c"), str(root))
+    assert out.startswith("Patch applied")
+    link = root / "good_link"
+    assert link.is_symlink()
+    assert link.resolve() == (root / "src.c").resolve()

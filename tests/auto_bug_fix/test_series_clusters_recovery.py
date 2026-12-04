@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from auto_bug_fix.bug_fix_config import BugFixConfig
 from auto_bug_fix.run_bug_fix import (
@@ -95,6 +96,29 @@ def test_missing_partition_is_requested_and_merged(tmp_path, monkeypatch):
     ]
     assert state.triage_assessment["public_interface_files"] == ["api.h"]
     assert tracker.gates["clusters"] == "recovered"
+
+
+def test_recovery_session_declares_its_output_path(tmp_path, monkeypatch):
+    """The partition session writes outside the worktree; it must be allowed."""
+    state = PipelineState()
+    state.triage_assessment = {}
+    tracker = _Tracker(tmp_path)
+    monkeypatch.setattr(
+        "auto_bug_fix.run_bug_fix.create_context_str", lambda *a, **k: ""
+    )
+    seen = {}
+
+    def fake_run(config, prompts, tracker=None):
+        seen["config"] = config
+        return []
+
+    monkeypatch.setattr("auto_bug_fix.run_bug_fix.claude_run", fake_run)
+
+    _ensure_series_clusters(_config(tmp_path), _claude(), state, tracker)
+
+    expected = os.path.abspath(os.path.join(str(tmp_path), "series_clusters.json"))
+    assert seen["config"].tool_extra_paths == [expected]
+    assert seen["config"].tool_path_confinement is True
 
 
 def test_failed_recovery_records_the_fallback(tmp_path, monkeypatch):

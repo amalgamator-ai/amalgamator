@@ -201,6 +201,7 @@ def _triage_phase_config(
     config: BugFixConfig,
     *,
     wall_minutes: int | None = None,
+    tool_extra_paths: list[str] | None = None,
 ) -> BugFixClaudeConfig:
     """Triage config with ``advanced.triage_effort`` applied.
 
@@ -227,6 +228,7 @@ def _triage_phase_config(
         wall_minutes=wm,
         max_iterations=config.triage_max_iterations,
         wall_optimizations=False,
+        tool_extra_paths=tool_extra_paths,
     )
     return base
 
@@ -1302,6 +1304,7 @@ def _generate_cluster_plan(
                         claude_config,
                         config,
                         wall_minutes=config.aux_wall_minutes,
+                        tool_extra_paths=[output_file],
                     ),
                     [prompt.prompt()],
                     tracker=tracker,
@@ -1495,7 +1498,9 @@ def _ensure_series_clusters(
     try:
         asyncio.run(
             claude_run(
-                _triage_phase_config(claude_config, config),
+                _triage_phase_config(
+                    claude_config, config, tool_extra_paths=[output_file]
+                ),
                 [prompt.prompt()],
                 tracker=tracker,
             )
