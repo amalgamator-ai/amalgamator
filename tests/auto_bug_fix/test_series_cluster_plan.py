@@ -256,3 +256,50 @@ def test_merge_keeps_clusters_from_triage():
     )
 
     assert merged["clusters"] == [{"id": "a", "commits": ["abc"]}]
+
+
+class _Tracker:
+    def __init__(self, output_dir):
+        self.output_dir = str(output_dir)
+        self.gates = {}
+
+    def record_gate(self, name, value):
+        self.gates[name] = value
+
+
+def test_cluster_plan_session_declares_its_output_path(tmp_path, monkeypatch):
+    """The plan session writes outside the worktree; it must be allowed."""
+    import os
+
+    from auto_bug_fix.run_bug_fix import PipelineState, _generate_cluster_plan
+    from auto_bug_fix.series_clusters import Cluster
+    from common.claude_utils import ClaudeConfig
+
+    rp, repo = _repo(tmp_path)
+    sha1 = _commit(repo, "src/a.c", "a\n", "one")
+    sha2 = _commit(repo, "src/b.c", "b\n", "two")
+    config = _config(rp, [sha1, sha2])
+    tracker = _Tracker(tmp_path)
+    monkeypatch.setattr(
+        "auto_bug_fix.run_bug_fix.create_context_str", lambda *a, **k: ""
+    )
+    seen = {}
+
+    def fake_run(cfg, prompts, tracker=None):
+        seen["config"] = cfg
+        return []
+
+    monkeypatch.setattr("auto_bug_fix.run_bug_fix.claude_run", fake_run)
+
+    cluster = Cluster(id="c1", commits=[sha1, sha2], intent="one and two")
+    _generate_cluster_plan(
+        config,
+        ClaudeConfig(model="test", allowed_tools=[], perm_mode="acceptEdits", cwd=None),
+        PipelineState(),
+        tracker,
+        cluster,
+    )
+
+    expected = os.path.abspath(os.path.join(str(tmp_path), "cluster_plan_c1.json"))
+    assert seen["config"].tool_extra_paths == [expected]
+    assert seen["config"].tool_path_confinement is True
