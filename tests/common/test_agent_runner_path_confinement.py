@@ -12,6 +12,7 @@ out of scope: it is the granted command channel, bounded separately.
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -385,3 +386,81 @@ def test_apply_patch_allows_in_tree_symlink_target(tmp_path) -> None:
     link = root / "good_link"
     assert link.is_symlink()
     assert link.resolve() == (root / "src.c").resolve()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation needs extra privileges"
+)
+def test_apply_patch_refuses_modified_symlink_target(tmp_path) -> None:
+    """A modified link carries its mode on the index line, not new mode."""
+    root = _worktree(tmp_path)
+    (root / "README").write_text("readme\n")
+    link = root / "link"
+    link.symlink_to("README")
+
+    patch = (
+        "diff --git a/link b/link\n"
+        "index 100b938..3594e94 120000\n"
+        "--- a/link\n"
+        "+++ b/link\n"
+        "@@ -1 +1 @@\n"
+        "-README\n"
+        "+/etc/passwd\n"
+    )
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Error:")
+    assert "symlink" in out
+    assert link.readlink() == Path("README")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation needs extra privileges"
+)
+def test_apply_patch_refuses_modified_symlink_without_mode_header(tmp_path) -> None:
+    """An existing symlink at the path is enough when no mode line is present."""
+    root = _worktree(tmp_path)
+    (root / "README").write_text("readme\n")
+    link = root / "link"
+    link.symlink_to("README")
+
+    patch = (
+        "diff --git a/link b/link\n"
+        "--- a/link\n+++ b/link\n@@ -1 +1 @@\n-README\n+/etc/passwd\n"
+    )
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Error:")
+    assert "symlink" in out
+    assert link.readlink() == Path("README")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation needs extra privileges"
+)
+def test_apply_patch_allows_modified_in_tree_symlink(tmp_path) -> None:
+    root = _worktree(tmp_path)
+    (root / "README").write_text("readme\n")
+    (root / "OTHER").write_text("other\n")
+    for args in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "t@t"],
+        ["git", "config", "user.name", "t"],
+    ):
+        subprocess.run(args, cwd=root, check=True, capture_output=True)
+    link = root / "link"
+    link.symlink_to("README")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "base"], cwd=root, check=True, capture_output=True
+    )
+
+    link.unlink()
+    link.symlink_to("OTHER")
+    patch = subprocess.run(
+        ["git", "diff"], cwd=root, capture_output=True, text=True, check=True
+    ).stdout
+    link.unlink()
+    link.symlink_to("README")
+
+    out = _tool_apply_patch(patch, str(root))
+    assert out.startswith("Patch applied")
+    assert link.readlink() == Path("OTHER")

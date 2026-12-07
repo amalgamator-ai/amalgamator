@@ -578,8 +578,9 @@ case-insensitively, since macOS/Windows filesystems fold case): hooks and
 config there execute with the pipeline's own git calls. `apply_patch`
 validates every path its diff headers can touch, including hunk-aware
 parsing so added lines that begin `+++`/`---` are not mistaken for
-headers, and it validates the target of a `120000` symlink hunk against
-the same boundary. The fused pre-RED, fused resolution and series
+headers, and it validates the target of a created or modified `120000`
+symlink hunk against the same boundary (including links whose mode appears
+only on the `index` line). The fused pre-RED, fused resolution and series
 cluster-plan/partition sessions declare their out-of-tree result/report
 files as exact paths, the only names outside the worktree those tools may
 write. Result files the prompts place inside the worktree

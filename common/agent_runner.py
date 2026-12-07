@@ -1243,18 +1243,34 @@ def _path_candidates(raw: str) -> list[str]:
 
 
 def _symlink_target_violation(patch: str, root: Path) -> str | None:
-    """Reject a patch-created symlink whose target leaves the worktree.
+    """Reject a patch-created or -modified symlink leaving the worktree.
 
-    A ``new mode 120000`` hunk's body is the link target, not file content:
-    the path headers validate where the link sits, this validates where it
-    points. Relative targets resolve from the link's parent directory, as the
-    OS resolves them, and both the ``-p0`` and ``-p1`` link locations are
-    checked.
+    A ``120000`` hunk's body is the link target, not file content: the path
+    headers validate where the link sits, this validates where it points.
+    The mode can arrive as ``new file mode``/``new mode``, as the trailing
+    mode of the ``index`` line (a *modified* link has no mode header), or be
+    inferred from an existing symlink at the named path for hand-written
+    patches that omit the mode entirely. Relative targets resolve from the
+    link's parent directory, as the OS resolves them, and both the ``-p0``
+    and ``-p1`` link locations are checked.
     """
     target_lines: list[str] = []
     link_paths: list[str] = []
     symlink = False
+    explicit_mode = False
     in_hunk = False
+
+    def existing_symlink() -> bool:
+        for candidate in link_paths:
+            path = Path(candidate)
+            if not path.is_absolute():
+                path = root / path
+            try:
+                if path.is_symlink():
+                    return True
+            except OSError:
+                continue
+        return False
 
     def check() -> str | None:
         target = "\n".join(target_lines)
@@ -1291,15 +1307,31 @@ def _symlink_target_violation(patch: str, root: Path) -> str | None:
             target_lines = []
             link_paths = []
             symlink = False
+            explicit_mode = False
             in_hunk = False
             continue
         if line.startswith("new file mode ") or line.startswith("new mode "):
             symlink = line.rsplit(None, 1)[-1] == "120000"
+            explicit_mode = True
             continue
         if line.startswith("deleted file mode "):
             symlink = False
+            explicit_mode = True
+            continue
+        if line.startswith("index "):
+            # A modified symlink reports its mode here:
+            # ``index <old>..<new> 120000``.
+            fields = line.split()
+            if len(fields) >= 3 and fields[-1].isdigit():
+                symlink = fields[-1] == "120000"
+                explicit_mode = True
             continue
         if line.startswith("@@"):
+            # Hand-written patches can omit the mode entirely; an existing
+            # symlink at the named path is enough to treat the hunk body as a
+            # target. An explicit non-symlink mode above wins (type changes).
+            if not explicit_mode and existing_symlink():
+                symlink = True
             in_hunk = True
             continue
         if in_hunk:
