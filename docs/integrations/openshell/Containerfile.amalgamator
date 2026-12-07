@@ -1,0 +1,41 @@
+# Build the Amalgamator workload image for running inside an OpenShell sandbox.
+#
+# The build context must contain `amalgamator-src/`, a clean copy of the
+# Amalgamator checkout (without `.venv`, `.git`, `runs`, or caches):
+#
+#   mkdir -p build/amalgamator-src
+#   rsync -a --delete \
+#     --exclude '.venv' --exclude '.git' --exclude 'runs' \
+#     --exclude '__pycache__' --exclude '.pytest_cache' --exclude '.ruff_cache' \
+#     /path/to/amalgamator/ build/amalgamator-src/
+#
+#   podman build -t localhost/amalgamator-openshell:latest \
+#     -f Containerfile.amalgamator build
+#
+# The image deliberately has no `USER` directive. OpenShell resolves the
+# sandbox workload identity from the policy (`process.run_as_user`), and the
+# `sandbox` account below (UID 1000) matches the example policy in
+# docs/integrations/openshell.md. The project is not installed as a package;
+# run the pipeline with `PYTHONPATH=/opt/amalgamator`.
+
+FROM docker.io/library/python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git make curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir uv
+
+COPY amalgamator-src /opt/amalgamator
+WORKDIR /opt/amalgamator
+RUN uv sync --frozen --python 3.12
+
+RUN useradd -u 1000 -m -d /home/sandbox sandbox \
+    && mkdir -p /workspace \
+    && chown -R sandbox:sandbox /home/sandbox /workspace \
+    && chmod -R a+rX /opt/amalgamator
+
+ENV HOME=/home/sandbox
+ENV PATH="/opt/amalgamator/.venv/bin:$PATH"
+WORKDIR /workspace
+CMD ["sleep", "infinity"]
