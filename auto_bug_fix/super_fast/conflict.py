@@ -127,9 +127,7 @@ def _marker_line(line: str, marker: str, size: int) -> bool:
     return found == marker and found_size == size
 
 
-def _find_marker(
-    lines: list[str], start: int, marker: str, size: int
-) -> int:
+def _find_marker(lines: list[str], start: int, marker: str, size: int) -> int:
     for index in range(start, len(lines)):
         if _marker_line(lines[index], marker, size):
             return index
@@ -315,11 +313,13 @@ def apply_resolutions(
         conflicts, key=lambda item: item.replace_start, reverse=True
     ):
         if conflict.start_line not in resolutions:
-            raise KeyError(f"missing resolution for {conflict.path}:{conflict.start_line}")
+            raise KeyError(
+                f"missing resolution for {conflict.path}:{conflict.start_line}"
+            )
         replacement = resolutions[conflict.start_line]
         if not replacement.endswith("\n"):
             replacement += "\n"
-        lines[conflict.replace_start : conflict.replace_end] = (
-            replacement.splitlines(keepends=True)
+        lines[conflict.replace_start : conflict.replace_end] = replacement.splitlines(
+            keepends=True
         )
     return "".join(lines)

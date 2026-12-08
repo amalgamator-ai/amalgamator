@@ -174,9 +174,7 @@ def resolve_conflicts(
 ) -> list[HunkResolution]:
     """Resolve every conflict independently; failures are not raised."""
 
-    return [
-        resolve_conflict(conflict, complete, model=model) for conflict in conflicts
-    ]
+    return [resolve_conflict(conflict, complete, model=model) for conflict in conflicts]
 
 
 def apply_resolution_batch(
@@ -197,8 +195,6 @@ def apply_resolution_batch(
             for item in failed
         )
         raise ResolutionApplyError(f"cannot apply failed resolutions: {details}")
-    mapping = {
-        item.conflict.start_line: item.resolved for item in resolutions
-    }
+    mapping = {item.conflict.start_line: item.resolved for item in resolutions}
     conflicts = [item.conflict for item in resolutions]
     return apply_resolutions(text, conflicts, mapping)

@@ -59,6 +59,23 @@ generated headers, lock files and build output. Documentation, CI config, fuzz
 harnesses, tests and generator scripts are ported with the fix, in single-commit
 and series mode alike.
 
+### Super-fast conflict path
+
+For a repository that is already conflicted — or one where a fix should be
+cherry-picked and resolved without the full phase pipeline — use the separate
+fast entry point:
+
+```bash
+python -m auto_bug_fix.run_super_fast \
+  --repo /path/to/repo --fix <commit> --model <model> --write
+```
+
+It parses `diff3` conflicts, tries whole-file mechanical application, relocates
+hunks whose context moved, and makes one small validated model call per
+remaining conflict. It writes a file only when every conflict in that file is
+valid, and it does not build, test, or commit. See
+[super_fast/README.md](super_fast/README.md).
+
 ### Deterministic safety nets (Phase 3a)
 
 Each is individually toggleable under `advanced:` so runs can ablate them.

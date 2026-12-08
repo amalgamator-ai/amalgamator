@@ -21,21 +21,21 @@ SINGLE = """def f():
 """
 
 DOUBLE = """first
-<<<<<<< HEAD
+    <<<<<<< HEAD
 ours-a
-||||||| base
+    ||||||| base
 base-a
-=======
+    =======
 theirs-a
->>>>>>> fix
+    >>>>>>> fix
 middle
-<<<<<<< HEAD
+    <<<<<<< HEAD
 ours-b
-||||||| base
+    ||||||| base
 base-b
-=======
+    =======
 theirs-b
->>>>>>> fix
+    >>>>>>> fix
 last
 """
 
@@ -56,9 +56,7 @@ def test_parse_single_conflict_with_context():
     assert conflict.tail_context == "    after = 3\n"
     assert conflict.replace_start == 1
     assert conflict.replace_end == 10
-    assert conflict.code == (
-        "    before = 1\n    ours = 2\n    after = 3\n"
-    )
+    assert conflict.code == ("    before = 1\n    ours = 2\n    after = 3\n")
 
 
 def test_conflict_patch_is_base_to_theirs():
@@ -82,11 +80,11 @@ def test_adjacent_conflicts_do_not_share_context():
 
 
 def test_parse_rejects_missing_base_section():
-    text = """<<<<<<< HEAD
+    text = """    <<<<<<< HEAD
 ours
-=======
+    =======
 theirs
->>>>>>> fix
+    >>>>>>> fix
 """
 
     try:

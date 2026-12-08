@@ -33,10 +33,18 @@ from auto_bug_fix.super_fast.resolver import (
     resolve_conflict,
     resolve_conflicts,
 )
+from auto_bug_fix.super_fast.runner import (
+    FileOutcome,
+    SuperFastRun,
+    resolve_after_pick,
+    resolve_repository,
+    unmerged_paths,
+)
 
 __all__ = [
     "Conflict",
     "ConflictParseError",
+    "FileOutcome",
     "HunkResolution",
     "LocateResult",
     "PatchHunk",
@@ -44,6 +52,7 @@ __all__ = [
     "ResolutionApplyError",
     "ResolutionCheck",
     "ResolutionParseError",
+    "SuperFastRun",
     "apply_resolution_batch",
     "apply_resolutions",
     "build_prompt",
@@ -52,6 +61,9 @@ __all__ = [
     "locate_and_apply",
     "parse_conflicts",
     "parse_patch",
+    "resolve_after_pick",
     "resolve_conflict",
     "resolve_conflicts",
+    "resolve_repository",
+    "unmerged_paths",
 ]

@@ -42,9 +42,7 @@ class PatchHunk:
         """Lines removed from or preserved in the base side."""
 
         return [
-            line[1:]
-            for line in self.body
-            if line[:1] in (" ", "-") and line[:1] != ""
+            line[1:] for line in self.body if line[:1] in (" ", "-") and line[:1] != ""
         ]
 
     @property
@@ -52,9 +50,7 @@ class PatchHunk:
         """Lines preserved in or added to the incoming side."""
 
         return [
-            line[1:]
-            for line in self.body
-            if line[:1] in (" ", "+") and line[:1] != ""
+            line[1:] for line in self.body if line[:1] in (" ", "+") and line[:1] != ""
         ]
 
 
@@ -174,8 +170,7 @@ def _best_window(
     best_start = 0
     for start in range(0, len(target_lines) - hunk.base_len + 1):
         window = [
-            _normalized(line)
-            for line in target_lines[start : start + hunk.base_len]
+            _normalized(line) for line in target_lines[start : start + hunk.base_len]
         ]
         score = difflib.SequenceMatcher(None, base_keys, window).ratio()
         if score > best_score:
@@ -205,9 +200,7 @@ def locate_and_apply(
     target_lines = target_text.splitlines(keepends=True)
     matches: list[LocatedHunk] = []
     for hunk in parse_patch(patch):
-        start, score, ambiguous = _best_window(
-            target_lines, hunk, ambiguity_margin
-        )
+        start, score, ambiguous = _best_window(target_lines, hunk, ambiguity_margin)
         if ambiguous:
             return LocateResult(
                 False,
