@@ -23,17 +23,35 @@ from auto_bug_fix.super_fast.locator import (
     locate_and_apply,
     parse_patch,
 )
+from auto_bug_fix.super_fast.resolver import (
+    HunkResolution,
+    ResolutionApplyError,
+    ResolutionParseError,
+    apply_resolution_batch,
+    build_prompt,
+    extract_resolution,
+    resolve_conflict,
+    resolve_conflicts,
+)
 
 __all__ = [
     "Conflict",
     "ConflictParseError",
+    "HunkResolution",
     "LocateResult",
     "PatchHunk",
     "PatchParseError",
+    "ResolutionApplyError",
     "ResolutionCheck",
+    "ResolutionParseError",
+    "apply_resolution_batch",
     "apply_resolutions",
+    "build_prompt",
     "check_resolution",
+    "extract_resolution",
     "locate_and_apply",
     "parse_conflicts",
     "parse_patch",
+    "resolve_conflict",
+    "resolve_conflicts",
 ]
