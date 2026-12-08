@@ -16,12 +16,24 @@ from auto_bug_fix.super_fast.conflict import (
     check_resolution,
     parse_conflicts,
 )
+from auto_bug_fix.super_fast.locator import (
+    LocateResult,
+    PatchHunk,
+    PatchParseError,
+    locate_and_apply,
+    parse_patch,
+)
 
 __all__ = [
     "Conflict",
     "ConflictParseError",
+    "LocateResult",
+    "PatchHunk",
+    "PatchParseError",
     "ResolutionCheck",
     "apply_resolutions",
     "check_resolution",
+    "locate_and_apply",
     "parse_conflicts",
+    "parse_patch",
 ]
