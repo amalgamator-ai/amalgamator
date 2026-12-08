@@ -1,0 +1,35 @@
+# Derived OpenShell supervisor image for the Podman /run/openshell workaround.
+#
+# On OpenShell 0.1.11 with the Podman compute driver, the supervisor image has
+# a root-owned /run and no /run/openshell. The Podman driver starts the
+# supervisor as the sandbox workload UID (here UID 1000), so the supervisor
+# cannot create /run/openshell or chmod a pre-created root-owned one, and the
+# sandbox fails during provisioning before the workload starts.
+#
+# This image pre-creates /run/openshell and /var/log owned by UID 1000 and runs
+# the supervisor as UID 1000, which matches the example policy in
+# docs/integrations/openshell.md. Treat it as a workaround for the upstream
+# bug, not as a supported configuration: if your policy uses a different UID,
+# change the chown/USER values to match, and prefer an upstream fix when one
+# is available.
+#
+# The Docker driver is not expected to need this image: it runs its supervisor
+# as a fixed UID 65534 and mounts /run as a tmpfs owned by the same UID with
+# mode 0700. Docker has not been verified end to end with this workload.
+#
+#   podman build -t localhost/openshell-supervisor-openshell:0.1.11 \
+#     -f Containerfile.supervisor .
+
+FROM docker.io/library/debian:trixie-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/openshell /var/log \
+    && chown 1000:1000 /run/openshell /var/log \
+    && chmod 0777 /run /run/openshell /var/log
+
+COPY --from=quay.io/ai-openshell/supervisor:0.1.11 /openshell-supervisor /openshell-supervisor
+RUN chmod 0555 /openshell-supervisor
+
+USER 1000:1000
+ENTRYPOINT ["/openshell-supervisor"]

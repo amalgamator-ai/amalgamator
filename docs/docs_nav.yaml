@@ -48,6 +48,14 @@ pages:
     title: External context template
     weight: 56
 
+  - path: integrations
+    title: Integrations
+    weight: 58
+    section: true
+  - path: integrations/openshell
+    title: OpenShell sandbox
+    weight: 10
+
   - path: reference
     title: Reference
     weight: 60
