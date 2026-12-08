@@ -24,6 +24,7 @@ _SCRATCH_EXCLUDES = (
     ".tmp/",
     ".agent-tmp/",
     ".agent-home/",
+    ".amalgamator-checks/",
     ".pytest_cache/",
     "__pycache__/",
 )

@@ -92,6 +92,12 @@ class BugFixConfig:
     # Wall-time tool mode for the LiteLLM loop (patch/edit/batch/run_checks);
     # off keeps requests byte-identical to the control behaviour.
     wall_optimizations: bool = False
+    # Confine the LiteLLM loop's file tools (read_file, write_file,
+    # edit_file, apply_patch) to the session worktree plus the report paths
+    # a phase declares; writes never touch .git metadata. bash stays the
+    # granted command channel, and the Claude SDK path applies its own tool
+    # permissions.
+    tool_path_confinement: bool = True
     # Deterministic test port when the per-file patch applies cleanly;
     # verbatim ports always take the fast path.
     pre_red_fast_tests: bool = True

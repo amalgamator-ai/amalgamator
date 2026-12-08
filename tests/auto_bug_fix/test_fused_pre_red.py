@@ -184,6 +184,38 @@ def test_fused_pre_red_reads_result_and_commits_session(tmp_path):
     assert "pre_red_result.json" not in tracked
 
 
+def test_fused_session_declares_report_paths_as_writable(tmp_path):
+    """Path confinement must allow exactly the session's artifact paths.
+
+    The fused prompt sends the agent to absolute result/report paths outside
+    the worktree; the session config must declare them so the confined file
+    tools can write them (and nothing else outside the worktree).
+    """
+    rp, fix = _repo(tmp_path)
+    state = _state()
+    run_dir, tracker = _tracker(tmp_path)
+    seen: dict[str, list] = {}
+
+    async def fake(claude_config, prompts, tracker=None):
+        seen.setdefault("configs", []).append(claude_config)
+        (Path(rp) / "base_test.c").write_text("int t;\n")
+        _git(rp, "add", "-A")
+        _git(rp, "commit", "-m", "test-port: TEST-1")
+        _write_result(run_dir)
+        return []
+
+    with patch("auto_bug_fix.run_bug_fix.claude_run", side_effect=fake):
+        outcome = _run_fused_pre_red(_config(rp, fix), _claude(rp), state, tracker)
+
+    assert outcome is not None and outcome["commit_type"] == "bug-fix"
+    configs = seen["configs"]
+    assert configs, "the fused session must have run"
+    extras = {Path(p).resolve() for p in (configs[0].tool_extra_paths or [])}
+    assert (run_dir / "pre_red_result.json").resolve() in extras
+    assert (run_dir / "fused_pre_red_report.md").resolve() in extras
+    assert configs[0].tool_path_confinement is True
+
+
 def _dirty_fix(rp, _fix):
     (Path(rp) / "base.c").write_text("int x = 2;\n")
 

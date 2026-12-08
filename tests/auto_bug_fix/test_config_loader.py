@@ -662,6 +662,35 @@ def test_describe_triage_effort_reports_inherited_run_effort():
     )
 
 
+# ---------- advanced.tool_path_confinement ----------
+
+
+def test_tool_path_confinement_defaults_on():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg())
+    assert parsed.tool_path_confinement is True
+
+
+def test_tool_path_confinement_advanced_can_disable():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg({"tool_path_confinement": False}))
+    assert parsed.tool_path_confinement is False
+
+
+def test_phase_config_carries_confinement_and_declared_paths():
+    claude_config = parse_claude_config({"claude": {}}, "/tmp/output")
+
+    phase_config = _phase_config(
+        claude_config, _bug_fix_config(), tool_extra_paths=["/tmp/run/report.md"]
+    )
+    assert phase_config.tool_path_confinement is True
+    assert phase_config.tool_extra_paths == ["/tmp/run/report.md"]
+
+    phase_config = _phase_config(
+        claude_config, _bug_fix_config(tool_path_confinement=False)
+    )
+    assert phase_config.tool_path_confinement is False
+    assert phase_config.tool_extra_paths is None
+
+
 def test_parse_claude_config_invalid_effort():
     config = {"claude": {"effort": "turbo"}}
     with pytest.raises(ConfigError):
