@@ -259,6 +259,16 @@ def test_triage_effort_rejects_non_string_value():
         parse_bug_fix_config(_triage_cfg({"triage_effort": True}))
 
 
+def test_super_fast_advanced_flag_defaults_off():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg())
+    assert not parsed.super_fast
+
+
+def test_super_fast_advanced_flag_parses_true():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg({"super_fast": True}))
+    assert parsed.super_fast
+
+
 def test_triage_effort_rejects_blank_value():
     with pytest.raises(ConfigError, match="triage_effort"):
         parse_bug_fix_config(_triage_cfg({"triage_effort": "   "}))

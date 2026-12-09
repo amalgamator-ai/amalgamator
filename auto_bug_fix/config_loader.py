@@ -525,6 +525,7 @@ def parse_bug_fix_config(
         blind_review=bool(advanced.get("blind_review", True)),
         profile=profile_name,
         profile_version=profile_version,
+        super_fast=bool(advanced.get("super_fast", False)),
         fused_resolution=bool(advanced.get("fused_resolution", False)),
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),

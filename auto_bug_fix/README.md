@@ -76,6 +76,34 @@ remaining conflict. It writes a file only when every conflict in that file is
 valid, and it does not build, test, or commit. See
 [super_fast/README.md](super_fast/README.md).
 
+The same fast layer can be enabled inside the full pipeline:
+
+```yaml
+advanced:
+  super_fast: true
+```
+
+In this mode the pipeline **skips Phase 0 through Phase 1.5** and starts at the
+cherry-pick. It runs the mechanical pass, the fast hunk resolver, and a build/
+test check. If any hunk or the verification fails, it resets to the frozen base
+and falls back to the established resolver. Either path continues through
+Phase 3a.1, Phase 3a.2, Phase 4, Phase 4.5, and Phase 5 unchanged:
+
+```text
+cherry-pick
+  → mechanical apply
+  → super-fast hunk resolution
+  → build/test check
+      ├── pass → commit → Phase 3a.1 / 3a.2
+      └── fail → reset → existing resolver → Phase 3a.1 / 3a.2
+  → Phase 4 build/test
+  → Phase 4.5 equivalence
+  → Phase 5 dossier
+```
+
+Triage, prerequisite discovery, test port, baseline/RED and their prompts do not
+run in this mode.
+
 ### Deterministic safety nets (Phase 3a)
 
 Each is individually toggleable under `advanced:` so runs can ablate them.

@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatch
@@ -6339,6 +6339,148 @@ def _prune_batch_skipped(
             os.remove(target)
 
 
+def _super_fast_complete(claude_config: ClaudeConfig) -> Callable[[str], str]:
+    """One direct completion call for a small conflict replacement."""
+
+    from common import llm_client
+
+    profile = claude_config.profile
+
+    def complete(prompt: str) -> str:
+        result = llm_client.completion(
+            model=claude_config.model,
+            messages=[{"role": "user", "content": prompt}],
+            profile=profile,
+            max_tokens=8192,
+        )
+        return result.text
+
+    return complete
+
+
+def _try_super_fast_resolution(
+    config: BugFixConfig,
+    claude_config: ClaudeConfig,
+    state: PipelineState,
+    tracker,
+    commit: str,
+    label: str,
+    conflict_summary_parts: list[str],
+    base_head: str,
+) -> bool:
+    """Resolve remaining conflicts with the fast path, then verify and finalize.
+
+    Returns ``True`` only after the fast resolution passed the normal build and
+    test check and the existing post-resolution review completed.  Any failure
+    returns ``False`` so the caller can reset and use the established resolver.
+    """
+
+    from auto_bug_fix.super_fast.runner import resolve_repository
+
+    try:
+        with tracker.phase("Phase 2+3a — Super-fast resolution"):
+            fast_run = resolve_repository(
+                config.repo_path,
+                _super_fast_complete(claude_config),
+                model=claude_config.model,
+                write=True,
+                use_locator=True,
+                use_mechanical=False,
+            )
+            if tracker:
+                tracker.record_gate(
+                    "super_fast_conflicts",
+                    str(sum(item.conflicts for item in fast_run.files)),
+                )
+                tracker.record_gate(
+                    "super_fast_resolution",
+                    "resolved" if fast_run.ok else "fallback",
+                )
+                tracker.record_gate(
+                    "resolution_mode",
+                    "super_fast" if fast_run.ok else "super_fast_fallback",
+                )
+            if not fast_run.ok:
+                detail = "; ".join(
+                    f"{item.path}: {item.error or item.status}"
+                    for item in fast_run.files
+                )
+                state.dossier.add(
+                    "Super-fast resolution",
+                    f"fallback: {detail or 'incomplete'}",
+                    "Phase 2+3a",
+                )
+                return False
+
+            state.dossier.add(
+                "Super-fast resolution",
+                "\n".join(
+                    f"{item.path}: {item.status}"
+                    + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
+                    for item in fast_run.files
+                ),
+                "Phase 2+3a",
+            )
+
+            # The fast path only validated the text contract.  Run the normal
+            # build/test check before committing its tree; a failure here is
+            # the signal to fall back to the established resolver.
+            try:
+                phase_4_verify(config, state)
+            except PipelineEscalation as exc:
+                state.verify_failures.clear()
+                if tracker:
+                    tracker.record_gate(
+                        "super_fast_resolution", "fallback_verification"
+                    )
+                    tracker.record_gate("resolution_mode", "super_fast_fallback")
+                state.dossier.add(
+                    "Super-fast verification failed",
+                    str(exc),
+                    "Phase 2+3a",
+                )
+                return False
+
+            fix_diff = _compute_fix_diff(config, commit)
+            context = create_context_str(claude_config, config)
+            _chunk_effort, _chunk_profile = _resolution_effort_override(
+                claude_config, config
+            )
+            claude_config_resolve = _phase_config(
+                claude_config,
+                config,
+                effort=_chunk_effort,
+                profile=_chunk_profile,
+                wall_minutes=config.resolution_wall_minutes,
+                max_iterations=config.resolution_max_iterations,
+                wrapup_at=config.resolution_wrapup_at,
+                idle_turns=config.resolution_idle_turns,
+                wall_optimizations=False,
+            )
+            conflict_summary_parts.append("Super-fast hunk resolution")
+            _finalize_resolution(
+                config,
+                claude_config_resolve,
+                state,
+                tracker,
+                commit,
+                label,
+                conflict_summary_parts,
+                base_head,
+                fix_diff,
+                context,
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
+        log.warning("%s: super-fast resolution failed: %s", label, exc)
+        state.dossier.add(
+            "Super-fast resolution failed",
+            f"{type(exc).__name__}: {exc}",
+            "Phase 2+3a",
+        )
+        return False
+
+
 def cherry_pick_and_resolve(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -6366,6 +6508,40 @@ def cherry_pick_and_resolve(
     uu_files = _resolve_conflicts_mechanically(
         config, state, tracker, commit, label, uu_files, conflict_summary_parts
     )
+
+    if uu_files and config.super_fast:
+        if _try_super_fast_resolution(
+            config,
+            claude_config,
+            state,
+            tracker,
+            commit,
+            label,
+            conflict_summary_parts,
+            base_head,
+        ):
+            return "resolved"
+        log.warning(
+            "%s: super-fast resolution did not verify — falling back to the "
+            "established resolver",
+            label,
+        )
+        state.dossier.add(
+            "Super-fast fallback",
+            "Fast resolution or its verification failed; resetting to the "
+            "frozen base and using the established resolver.",
+            "Phase 2+3a",
+        )
+        git_cherry_pick_abort(config.repo_path)
+        git_reset_hard(config.repo_path, base_head)
+        outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
+            config, state, commit, label, skip_set, drop_empty=drop_empty
+        )
+        if outcome != "conflicts":
+            return outcome
+        uu_files = _resolve_conflicts_mechanically(
+            config, state, tracker, commit, label, uu_files, conflict_summary_parts
+        )
 
     if uu_files and config.fused_resolution:
         fused_result = _run_fused_resolution(
@@ -9466,296 +9642,323 @@ def _run_pipeline_phases(
             ingest_lines.append(f"Trailer: {trailer_match[0]}")
         state.dossier.add("Patch ingest", "\n".join(ingest_lines), "Phase -1 — Ingest")
 
-    with tracker.phase("Phase 0 — Triage"):
-        triage_gates = phase_0_triage(config, claude_config, state)
-        state.dossier.add("Triage result", str(triage_gates), "Phase 0")
-        tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
-        tracker.record_gate("ancestry", triage_gates["ancestry"])
-
-        if config.evidence_checks:
-            try:
-                # With source == target (fix commit passed separately, e.g.
-                # unrelated-history setups) the scan would walk the target's
-                # entire history for upstream follow-ups — wrong corpus.
-                followup_ref = config.fix_upstream_ref or config.source_fix_commit
-                if git_rev_parse(
-                    config.repo_path, config.source_branch
-                ) != git_rev_parse(config.repo_path, config.target_branch):
-                    state.followup_fixes = scan_followup_fixes(
-                        config.repo_path, followup_ref, config.source_branch
-                    )
-                if state.followup_fixes:
-                    state.followup_fixes_commit = git_rev_parse(
-                        config.repo_path, config.source_fix_commit
-                    )
-            except Exception as e:
-                log.warning("Follow-up fix scan failed: %s", e)
-            if state.followup_fixes:
-                log.info(
-                    "Upstream has %d follow-up fixes to the ported commit",
-                    len(state.followup_fixes),
-                )
-                state.dossier.add(
-                    "Upstream follow-up fixes to the ported commit",
-                    "\n".join(state.followup_fixes),
-                    "Phase 0 — git log --grep 'Fixes:'",
-                )
-                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
-
-    with tracker.phase("Phase 0.5 — Semantic triage"):
-        assessment: dict = {}
-        fused_pre_red_ok = False
-        if config.fused_pre_red and config.source_fix_commits:
-            log.info(
-                "Phase 0.5: fused pre-RED session skipped in commit-series mode — "
-                "the series needs its own triage and per-cluster planning"
-            )
-            tracker.record_gate("pre_red_mode", "series_legacy")
-        if config.fused_pre_red and not config.source_fix_commits:
-            assessment = (
-                _run_fused_pre_red_phase(config, claude_config, state, tracker) or {}
-            )
-            fused_pre_red_ok = bool(assessment)
-            if not fused_pre_red_ok:
-                log.warning(
-                    "Fused pre-RED session failed — falling back to separate "
-                    "Phase 0.5/0.5b/0.5c"
-                )
-                tracker.record_gate("pre_red_mode", "fused_fallback")
-        if not assessment:
-            deterministic = (
-                _series_triage_assessment(config, state)
-                if config.source_fix_commits
-                else {}
-            )
-            assessment = phase_0_5_semantic_triage(
-                config, claude_config, state, tracker
-            )
-            if deterministic:
-                assessment = _merge_series_assessment(deterministic, assessment)
-                state.triage_assessment = assessment
-                state.priority_files = (
-                    assessment.get("priority_files") or state.allowed_modules
-                )
-                _ensure_series_clusters(config, claude_config, state, tracker)
+    assessment: dict = {}
+    fused_pre_red_ok = False
+    if config.super_fast:
+        log.info(
+            "super-fast: skipping Phase 0 through Phase 1.5; starting at cherry-pick"
+        )
+        tracker.record_gate("super_fast", "on")
         state.dossier.add(
-            "Semantic triage",
-            json.dumps(assessment, indent=2) if assessment else "no assessment",
-            "Phase 0.5",
+            "Super-fast mode",
+            "Phase 0 through Phase 1.5 skipped; starting at cherry-pick.",
+            "Phase 0",
         )
-        tracker.record_gate(
-            "difficulty", assessment.get("estimated_difficulty", "unknown")
-        )
-        tracker.record_gate(
-            "recommendation", assessment.get("recommendation", "unknown")
-        )
-        tracker.record_gate("triage_effort", config.triage_effort or "inherit")
-        tracker.record_gate("run_effort", claude_config.effort or "unset")
-        triage_dest: str | None = None
-        if assessment:
-            triage_dest = os.path.join(tracker.output_dir, "semantic_triage.json")
-            with open(triage_dest, "w") as f:
-                json.dump(assessment, f, indent=2)
+    if not config.super_fast:
+        with tracker.phase("Phase 0 — Triage"):
+            triage_gates = phase_0_triage(config, claude_config, state)
+            state.dossier.add("Triage result", str(triage_gates), "Phase 0")
+            tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
+            tracker.record_gate("ancestry", triage_gates["ancestry"])
 
-        if config.evidence_checks:
-            prereqs = state.triage_assessment.get("prerequisites", [])
-            if prereqs:
+            if config.evidence_checks:
                 try:
-                    corrections = validate_triage_prerequisites(
-                        config.repo_path, config.target_branch, prereqs
-                    )
+                    # With source == target (fix commit passed separately, e.g.
+                    # unrelated-history setups) the scan would walk the target's
+                    # entire history for upstream follow-ups — wrong corpus.
+                    followup_ref = config.fix_upstream_ref or config.source_fix_commit
+                    if git_rev_parse(
+                        config.repo_path, config.source_branch
+                    ) != git_rev_parse(config.repo_path, config.target_branch):
+                        state.followup_fixes = scan_followup_fixes(
+                            config.repo_path, followup_ref, config.source_branch
+                        )
+                    if state.followup_fixes:
+                        state.followup_fixes_commit = git_rev_parse(
+                            config.repo_path, config.source_fix_commit
+                        )
                 except Exception as e:
-                    log.warning("Triage prerequisite validation failed: %s", e)
-                    corrections = []
-                for corr in corrections:
-                    log.warning(
-                        "Triage correction: %s — %s", corr.symbol, corr.correction
+                    log.warning("Follow-up fix scan failed: %s", e)
+                if state.followup_fixes:
+                    log.info(
+                        "Upstream has %d follow-up fixes to the ported commit",
+                        len(state.followup_fixes),
                     )
-                    for p in prereqs:
-                        if p.get("symbol") == corr.symbol:
-                            p["corrected"] = True
-                            p["original_reason"] = corr.original_reason
-                            p["reason"] = corr.correction
                     state.dossier.add(
-                        f"Triage correction: {corr.symbol}",
-                        f"Original: {corr.original_reason}\n"
-                        f"Correction: {corr.correction}",
-                        "Phase 0.5.1 — deterministic prerequisite validation",
+                        "Upstream follow-up fixes to the ported commit",
+                        "\n".join(state.followup_fixes),
+                        "Phase 0 — git log --grep 'Fixes:'",
                     )
-                if corrections:
-                    tracker.record_gate("triage_corrections", str(len(corrections)))
-                    if assessment and triage_dest is not None:
-                        with open(triage_dest, "w") as f:
-                            json.dump(assessment, f, indent=2)
+                    tracker.record_gate(
+                        "followup_fixes", str(len(state.followup_fixes))
+                    )
+
+        with tracker.phase("Phase 0.5 — Semantic triage"):
+            assessment: dict = {}
+            fused_pre_red_ok = False
+            if config.fused_pre_red and config.source_fix_commits:
+                log.info(
+                    "Phase 0.5: fused pre-RED session skipped in commit-series mode — "
+                    "the series needs its own triage and per-cluster planning"
+                )
+                tracker.record_gate("pre_red_mode", "series_legacy")
+            if config.fused_pre_red and not config.source_fix_commits:
+                assessment = (
+                    _run_fused_pre_red_phase(config, claude_config, state, tracker)
+                    or {}
+                )
+                fused_pre_red_ok = bool(assessment)
+                if not fused_pre_red_ok:
+                    log.warning(
+                        "Fused pre-RED session failed — falling back to separate "
+                        "Phase 0.5/0.5b/0.5c"
+                    )
+                    tracker.record_gate("pre_red_mode", "fused_fallback")
+            if not assessment:
+                deterministic = (
+                    _series_triage_assessment(config, state)
+                    if config.source_fix_commits
+                    else {}
+                )
+                assessment = phase_0_5_semantic_triage(
+                    config, claude_config, state, tracker
+                )
+                if deterministic:
+                    assessment = _merge_series_assessment(deterministic, assessment)
+                    state.triage_assessment = assessment
+                    state.priority_files = (
+                        assessment.get("priority_files") or state.allowed_modules
+                    )
+                    _ensure_series_clusters(config, claude_config, state, tracker)
+            state.dossier.add(
+                "Semantic triage",
+                json.dumps(assessment, indent=2) if assessment else "no assessment",
+                "Phase 0.5",
+            )
+            tracker.record_gate(
+                "difficulty", assessment.get("estimated_difficulty", "unknown")
+            )
+            tracker.record_gate(
+                "recommendation", assessment.get("recommendation", "unknown")
+            )
+            tracker.record_gate("triage_effort", config.triage_effort or "inherit")
+            tracker.record_gate("run_effort", claude_config.effort or "unset")
+            triage_dest: str | None = None
+            if assessment:
+                triage_dest = os.path.join(tracker.output_dir, "semantic_triage.json")
+                with open(triage_dest, "w") as f:
+                    json.dump(assessment, f, indent=2)
+
+            if config.evidence_checks:
+                prereqs = state.triage_assessment.get("prerequisites", [])
+                if prereqs:
+                    try:
+                        corrections = validate_triage_prerequisites(
+                            config.repo_path, config.target_branch, prereqs
+                        )
+                    except Exception as e:
+                        log.warning("Triage prerequisite validation failed: %s", e)
+                        corrections = []
+                    for corr in corrections:
+                        log.warning(
+                            "Triage correction: %s — %s", corr.symbol, corr.correction
+                        )
+                        for p in prereqs:
+                            if p.get("symbol") == corr.symbol:
+                                p["corrected"] = True
+                                p["original_reason"] = corr.original_reason
+                                p["reason"] = corr.correction
+                        state.dossier.add(
+                            f"Triage correction: {corr.symbol}",
+                            f"Original: {corr.original_reason}\n"
+                            f"Correction: {corr.correction}",
+                            "Phase 0.5.1 — deterministic prerequisite validation",
+                        )
+                    if corrections:
+                        tracker.record_gate("triage_corrections", str(len(corrections)))
+                        if assessment and triage_dest is not None:
+                            with open(triage_dest, "w") as f:
+                                json.dump(assessment, f, indent=2)
 
     cherry_pick_succeeded = False
     try:
-        prereqs = state.triage_assessment.get("prerequisites", [])
-        portable_prereqs = [
-            p for p in prereqs if p.get("portable", False) and p.get("introduced_by")
-        ]
-        if portable_prereqs and not fused_pre_red_ok and not config.source_fix_commits:
-            with tracker.phase("Phase 0.5b — Prerequisite chain"):
-                ported = port_prerequisite_chain(config, claude_config, state, tracker)
+        if not config.super_fast:
+            prereqs = state.triage_assessment.get("prerequisites", [])
+            portable_prereqs = [
+                p
+                for p in prereqs
+                if p.get("portable", False) and p.get("introduced_by")
+            ]
+            if (
+                portable_prereqs
+                and not fused_pre_red_ok
+                and not config.source_fix_commits
+            ):
+                with tracker.phase("Phase 0.5b — Prerequisite chain"):
+                    ported = port_prerequisite_chain(
+                        config, claude_config, state, tracker
+                    )
+                    state.dossier.add(
+                        "Prerequisites ported",
+                        json.dumps(ported, indent=2) if ported else "none",
+                        "Phase 0.5b",
+                    )
+                    tracker.record_gate("prerequisites_ported", str(len(ported)))
+            elif portable_prereqs and config.source_fix_commits:
+                # Series mode ports the ordered upstream commits exactly as the
+                # source branch presents them. Porting triage-inferred
+                # prerequisites first would change that order and can pull in a
+                # large feature the series does not need on its own (e.g. the
+                # billion-laughs accounting on expat 2.2.5).
+                log.info(
+                    "Phase 0.5b: skipping prerequisite chain in commit-series mode "
+                    "(%d portable prerequisite(s) not ported)",
+                    len(portable_prereqs),
+                )
                 state.dossier.add(
-                    "Prerequisites ported",
-                    json.dumps(ported, indent=2) if ported else "none",
+                    "Prerequisites skipped (commit-series mode)",
+                    "\n".join(
+                        f"{p.get('symbol', 'unknown')}: {p.get('introduced_by', '')}"
+                        for p in portable_prereqs
+                    ),
                     "Phase 0.5b",
                 )
-                tracker.record_gate("prerequisites_ported", str(len(ported)))
-        elif portable_prereqs and config.source_fix_commits:
-            # Series mode ports the ordered upstream commits exactly as the
-            # source branch presents them. Porting triage-inferred
-            # prerequisites first would change that order and can pull in a
-            # large feature the series does not need on its own (e.g. the
-            # billion-laughs accounting on expat 2.2.5).
-            log.info(
-                "Phase 0.5b: skipping prerequisite chain in commit-series mode "
-                "(%d portable prerequisite(s) not ported)",
-                len(portable_prereqs),
-            )
-            state.dossier.add(
-                "Prerequisites skipped (commit-series mode)",
-                "\n".join(
-                    f"{p.get('symbol', 'unknown')}: {p.get('introduced_by', '')}"
-                    for p in portable_prereqs
-                ),
-                "Phase 0.5b",
-            )
-            tracker.record_gate("prerequisites_ported", "0 (series mode)")
+                tracker.record_gate("prerequisites_ported", "0 (series mode)")
 
-        test_files_in_commit = _planned_test_files(state)
-        if test_files_in_commit and not fused_pre_red_ok:
-            with tracker.phase("Phase 0.5c — Test port"):
-                head_before_test_port = git_rev_parse(config.repo_path, "HEAD")
-                # The test-port agent may commit for itself; the boundary
-                # below only covers what it left in the worktree.
-                with _agent_commit_guard(
-                    config, state, "Phase 0.5c", head_before_test_port
-                ):
-                    ported_tests = phase_0_5c_test_port(
-                        config,
-                        claude_config,
-                        state,
-                        tracker,
-                        test_files=test_files_in_commit,
-                    )
-                state.dossier.add(
-                    "Test port",
-                    "\n".join(ported_tests) if ported_tests else "no tests ported",
-                    "Phase 0.5c",
-                )
-                tracker.record_gate("test_files_ported", str(len(ported_tests)))
-                if ported_tests:
-                    _stage_or_escalate(config, state, "Phase 0.5c (test port)")
-                    git_commit(
-                        config.repo_path,
-                        f"Port test files for {config.issue_id} (Phase 0.5c)\n\nPorted before fix to enable RED/GREEN checking",
-                    )
-
-        with tracker.phase("Phase 1 — Baseline + RED"):
-            phase_1_baseline_and_red(
-                config,
-                claude_config,
-                state,
-                skip_tests=bool(config.source_fix_commits),
-            )
-
-            baseline_summary = f"Build: {'PASSED' if state.baseline_build_exit == 0 else 'FAILED (exit ' + str(state.baseline_build_exit) + ')'}"
-            if config.source_fix_commits:
-                baseline_summary += (
-                    f"\nTest ({config.test_command}): skipped (commit-series mode; "
-                    "runs after the final commit)"
-                )
-            else:
-                baseline_summary += f"\nTest ({config.test_command}): {'PASSED' if not state.baseline else str(len(state.baseline)) + ' pre-existing failures'}"
-            for entry in state.baseline_verification:
-                status = (
-                    "PASSED"
-                    if entry["exit_code"] == 0
-                    else f"FAILED (exit {entry['exit_code']}, pre-existing)"
-                )
-                baseline_summary += f"\n{entry['cmd']}: {status}"
-            state.dossier.add(
-                "Baseline (clean target branch)", baseline_summary, "Phase 1"
-            )
-
-        if state.red_passed_output:
-            with tracker.phase("Phase 1.5 — RED triage"):
-                triage_result = phase_1_5_red_triage(
-                    config, claude_config, state, tracker
-                )
-                verdict = triage_result.get("verdict", "inconclusive").strip().lower()
-                tracker.record_gate("red_triage_verdict", verdict)
-                state.dossier.add(
-                    "RED triage",
-                    f"Verdict: {verdict}\n{triage_result.get('reasoning', 'no reasoning')}",
-                    "Phase 1.5",
-                )
-
-                if verdict == "not_vulnerable":
-                    raise PipelineStop(
-                        f"RED triage: target branch is not vulnerable — {triage_result.get('reasoning', '')[:200]}"
-                    )
-
-                if verdict == "mitigated":
-                    log.info(
-                        "RED triage: root cause present but mitigated — porting fix for defense-in-depth"
-                    )
-                    state.red_passed_output = ""
-
-                elif verdict == "vulnerable":
-                    replacement = triage_result.get("replacement_test_file")
-                    if replacement and os.path.exists(replacement):
-                        log.info(
-                            "RED triage produced replacement test — rerunning RED check"
+            test_files_in_commit = _planned_test_files(state)
+            if test_files_in_commit and not fused_pre_red_ok:
+                with tracker.phase("Phase 0.5c — Test port"):
+                    head_before_test_port = git_rev_parse(config.repo_path, "HEAD")
+                    # The test-port agent may commit for itself; the boundary
+                    # below only covers what it left in the worktree.
+                    with _agent_commit_guard(
+                        config, state, "Phase 0.5c", head_before_test_port
+                    ):
+                        ported_tests = phase_0_5c_test_port(
+                            config,
+                            claude_config,
+                            state,
+                            tracker,
+                            test_files=test_files_in_commit,
                         )
-                        _stage_or_escalate(
-                            config, state, "Phase 1.5 (replacement test)"
-                        )
+                    state.dossier.add(
+                        "Test port",
+                        "\n".join(ported_tests) if ported_tests else "no tests ported",
+                        "Phase 0.5c",
+                    )
+                    tracker.record_gate("test_files_ported", str(len(ported_tests)))
+                    if ported_tests:
+                        _stage_or_escalate(config, state, "Phase 0.5c (test port)")
                         git_commit(
                             config.repo_path,
-                            f"RED triage replacement test for {config.issue_id} (Phase 1.5)",
+                            f"Port test files for {config.issue_id} (Phase 0.5c)\n\nPorted before fix to enable RED/GREEN checking",
                         )
-                        # Baseline for the rerun's own side effects: the
-                        # replacement test is committed above, so anything the
-                        # rerun dirties is verification dirt, not agent work.
-                        rerun_baseline = _worktree_snapshot(config)
-                        with _discarding_verification_dirt(
-                            config, rerun_baseline, state, "Phase 1.5 RED re-run"
-                        ):
-                            rerun_exit, rerun_output = capture_output(
-                                [config.test_command],
-                                config.build_dir,
-                                timeout=config.command_timeout,
-                            )
-                        if rerun_exit != 0:
-                            log.info(
-                                "RED triage replacement test confirms vulnerability (exit %d) — continuing",
-                                rerun_exit,
-                            )
-                            state.baseline = parse_test_failures(rerun_output, "")
-                            state.red_passed_output = ""
-                        else:
-                            log.warning(
-                                "RED triage replacement test also passes — escalating to Phase 4b"
-                            )
-                            raise PipelineEscalation(
-                                "RED triage: replacement test also passes on unmodified code"
-                            )
-                    else:
-                        log.warning(
-                            "RED triage says vulnerable but no valid replacement test — escalating"
-                        )
-                        raise PipelineEscalation(
-                            "RED triage: vulnerable verdict but no replacement test produced"
-                        )
+
+            with tracker.phase("Phase 1 — Baseline + RED"):
+                phase_1_baseline_and_red(
+                    config,
+                    claude_config,
+                    state,
+                    skip_tests=bool(config.source_fix_commits),
+                )
+
+                baseline_summary = f"Build: {'PASSED' if state.baseline_build_exit == 0 else 'FAILED (exit ' + str(state.baseline_build_exit) + ')'}"
+                if config.source_fix_commits:
+                    baseline_summary += (
+                        f"\nTest ({config.test_command}): skipped (commit-series mode; "
+                        "runs after the final commit)"
+                    )
                 else:
-                    raise PipelineEscalation(
-                        "RED triage inconclusive — escalating to Phase 4b"
+                    baseline_summary += f"\nTest ({config.test_command}): {'PASSED' if not state.baseline else str(len(state.baseline)) + ' pre-existing failures'}"
+                for entry in state.baseline_verification:
+                    status = (
+                        "PASSED"
+                        if entry["exit_code"] == 0
+                        else f"FAILED (exit {entry['exit_code']}, pre-existing)"
+                    )
+                    baseline_summary += f"\n{entry['cmd']}: {status}"
+                state.dossier.add(
+                    "Baseline (clean target branch)", baseline_summary, "Phase 1"
+                )
+
+            if state.red_passed_output:
+                with tracker.phase("Phase 1.5 — RED triage"):
+                    triage_result = phase_1_5_red_triage(
+                        config, claude_config, state, tracker
+                    )
+                    verdict = (
+                        triage_result.get("verdict", "inconclusive").strip().lower()
+                    )
+                    tracker.record_gate("red_triage_verdict", verdict)
+                    state.dossier.add(
+                        "RED triage",
+                        f"Verdict: {verdict}\n{triage_result.get('reasoning', 'no reasoning')}",
+                        "Phase 1.5",
                     )
 
-        _pre_cherry_pick_cleanup(config, state)
+                    if verdict == "not_vulnerable":
+                        raise PipelineStop(
+                            f"RED triage: target branch is not vulnerable — {triage_result.get('reasoning', '')[:200]}"
+                        )
+
+                    if verdict == "mitigated":
+                        log.info(
+                            "RED triage: root cause present but mitigated — porting fix for defense-in-depth"
+                        )
+                        state.red_passed_output = ""
+
+                    elif verdict == "vulnerable":
+                        replacement = triage_result.get("replacement_test_file")
+                        if replacement and os.path.exists(replacement):
+                            log.info(
+                                "RED triage produced replacement test — rerunning RED check"
+                            )
+                            _stage_or_escalate(
+                                config, state, "Phase 1.5 (replacement test)"
+                            )
+                            git_commit(
+                                config.repo_path,
+                                f"RED triage replacement test for {config.issue_id} (Phase 1.5)",
+                            )
+                            # Baseline for the rerun's own side effects: the
+                            # replacement test is committed above, so anything the
+                            # rerun dirties is verification dirt, not agent work.
+                            rerun_baseline = _worktree_snapshot(config)
+                            with _discarding_verification_dirt(
+                                config, rerun_baseline, state, "Phase 1.5 RED re-run"
+                            ):
+                                rerun_exit, rerun_output = capture_output(
+                                    [config.test_command],
+                                    config.build_dir,
+                                    timeout=config.command_timeout,
+                                )
+                            if rerun_exit != 0:
+                                log.info(
+                                    "RED triage replacement test confirms vulnerability (exit %d) — continuing",
+                                    rerun_exit,
+                                )
+                                state.baseline = parse_test_failures(rerun_output, "")
+                                state.red_passed_output = ""
+                            else:
+                                log.warning(
+                                    "RED triage replacement test also passes — escalating to Phase 4b"
+                                )
+                                raise PipelineEscalation(
+                                    "RED triage: replacement test also passes on unmodified code"
+                                )
+                        else:
+                            log.warning(
+                                "RED triage says vulnerable but no valid replacement test — escalating"
+                            )
+                            raise PipelineEscalation(
+                                "RED triage: vulnerable verdict but no replacement test produced"
+                            )
+                    else:
+                        raise PipelineEscalation(
+                            "RED triage inconclusive — escalating to Phase 4b"
+                        )
+
+            _pre_cherry_pick_cleanup(config, state)
 
         with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
             files_to_skip = state.triage_assessment.get("files_to_skip", [])

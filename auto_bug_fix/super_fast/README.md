@@ -13,6 +13,12 @@ backport pipeline:
 It does not build, test, commit, push, or claim semantic equivalence. Those
 remain the caller's responsibility.
 
+The package also backs the pipeline's `advanced.super_fast: true` mode. There,
+the pipeline skips Phase 0 through Phase 1.5, starts at the cherry-pick, runs
+the mechanical pass and this fast resolver, checks build/test, and falls back to
+the established resolver on any failure before continuing through the normal
+Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5 steps.
+
 ## Requirements
 
 - Git configured with the `diff3` conflict style:
