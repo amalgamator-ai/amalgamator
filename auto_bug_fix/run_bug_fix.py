@@ -6378,99 +6378,100 @@ def _try_super_fast_resolution(
     from auto_bug_fix.super_fast.runner import resolve_repository
 
     try:
-        with tracker.phase("Phase 2+3a — Super-fast resolution"):
-            fast_run = resolve_repository(
-                config.repo_path,
-                _super_fast_complete(claude_config),
-                model=claude_config.model,
-                write=True,
-                use_locator=True,
-                use_mechanical=False,
+        fast_start = time.monotonic()
+        fast_run = resolve_repository(
+            config.repo_path,
+            _super_fast_complete(claude_config),
+            model=claude_config.model,
+            write=True,
+            use_locator=True,
+            use_mechanical=False,
+        )
+        if tracker:
+            tracker.record_gate(
+                "super_fast_seconds",
+                f"{time.monotonic() - fast_start:.1f}",
             )
-            if tracker:
-                tracker.record_gate(
-                    "super_fast_conflicts",
-                    str(sum(item.conflicts for item in fast_run.files)),
-                )
-                tracker.record_gate(
-                    "super_fast_resolution",
-                    "resolved" if fast_run.ok else "fallback",
-                )
-                tracker.record_gate(
-                    "resolution_mode",
-                    "super_fast" if fast_run.ok else "super_fast_fallback",
-                )
-            if not fast_run.ok:
-                detail = "; ".join(
-                    f"{item.path}: {item.error or item.status}"
-                    for item in fast_run.files
-                )
-                state.dossier.add(
-                    "Super-fast resolution",
-                    f"fallback: {detail or 'incomplete'}",
-                    "Phase 2+3a",
-                )
-                return False
-
+            tracker.record_gate(
+                "super_fast_conflicts",
+                str(sum(item.conflicts for item in fast_run.files)),
+            )
+            tracker.record_gate(
+                "super_fast_resolution",
+                "resolved" if fast_run.ok else "fallback",
+            )
+            tracker.record_gate(
+                "resolution_mode",
+                "super_fast" if fast_run.ok else "super_fast_fallback",
+            )
+        if not fast_run.ok:
+            detail = "; ".join(
+                f"{item.path}: {item.error or item.status}" for item in fast_run.files
+            )
             state.dossier.add(
                 "Super-fast resolution",
-                "\n".join(
-                    f"{item.path}: {item.status}"
-                    + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
-                    for item in fast_run.files
-                ),
+                f"fallback: {detail or 'incomplete'}",
                 "Phase 2+3a",
             )
+            return False
 
-            # The fast path only validated the text contract.  Run the normal
-            # build/test check before committing its tree; a failure here is
-            # the signal to fall back to the established resolver.
-            try:
-                phase_4_verify(config, state)
-            except PipelineEscalation as exc:
-                state.verify_failures.clear()
-                if tracker:
-                    tracker.record_gate(
-                        "super_fast_resolution", "fallback_verification"
-                    )
-                    tracker.record_gate("resolution_mode", "super_fast_fallback")
-                state.dossier.add(
-                    "Super-fast verification failed",
-                    str(exc),
-                    "Phase 2+3a",
-                )
-                return False
+        state.dossier.add(
+            "Super-fast resolution",
+            "\n".join(
+                f"{item.path}: {item.status}"
+                + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
+                for item in fast_run.files
+            ),
+            "Phase 2+3a",
+        )
 
-            fix_diff = _compute_fix_diff(config, commit)
-            context = create_context_str(claude_config, config)
-            _chunk_effort, _chunk_profile = _resolution_effort_override(
-                claude_config, config
+        # The fast path only validated the text contract.  Run the normal
+        # build/test check before committing its tree; a failure here is
+        # the signal to fall back to the established resolver.
+        try:
+            phase_4_verify(config, state)
+        except PipelineEscalation as exc:
+            state.verify_failures.clear()
+            if tracker:
+                tracker.record_gate("super_fast_resolution", "fallback_verification")
+                tracker.record_gate("resolution_mode", "super_fast_fallback")
+            state.dossier.add(
+                "Super-fast verification failed",
+                str(exc),
+                "Phase 2+3a",
             )
-            claude_config_resolve = _phase_config(
-                claude_config,
-                config,
-                effort=_chunk_effort,
-                profile=_chunk_profile,
-                wall_minutes=config.resolution_wall_minutes,
-                max_iterations=config.resolution_max_iterations,
-                wrapup_at=config.resolution_wrapup_at,
-                idle_turns=config.resolution_idle_turns,
-                wall_optimizations=False,
-            )
-            conflict_summary_parts.append("Super-fast hunk resolution")
-            _finalize_resolution(
-                config,
-                claude_config_resolve,
-                state,
-                tracker,
-                commit,
-                label,
-                conflict_summary_parts,
-                base_head,
-                fix_diff,
-                context,
-            )
-            return True
+            return False
+
+        fix_diff = _compute_fix_diff(config, commit)
+        context = create_context_str(claude_config, config)
+        _chunk_effort, _chunk_profile = _resolution_effort_override(
+            claude_config, config
+        )
+        claude_config_resolve = _phase_config(
+            claude_config,
+            config,
+            effort=_chunk_effort,
+            profile=_chunk_profile,
+            wall_minutes=config.resolution_wall_minutes,
+            max_iterations=config.resolution_max_iterations,
+            wrapup_at=config.resolution_wrapup_at,
+            idle_turns=config.resolution_idle_turns,
+            wall_optimizations=False,
+        )
+        conflict_summary_parts.append("Super-fast hunk resolution")
+        _finalize_resolution(
+            config,
+            claude_config_resolve,
+            state,
+            tracker,
+            commit,
+            label,
+            conflict_summary_parts,
+            base_head,
+            fix_diff,
+            context,
+        )
+        return True
     except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
         log.warning("%s: super-fast resolution failed: %s", label, exc)
         state.dossier.add(
