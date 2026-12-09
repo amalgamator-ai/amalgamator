@@ -65,10 +65,13 @@ def test_super_fast_falls_back_when_fast_resolution_fails(
     assert any("fallback" in item.content for item in state.dossier.items)
 
 
-def test_super_fast_falls_back_when_verification_fails(
-    tmp_path, bug_cfg, claude_cfg, mocker
-):
-    config = replace(bug_cfg, super_fast=True)
+def test_super_fast_falls_back_when_repair_fails(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(
+        bug_cfg,
+        super_fast=True,
+        build_command="make",
+        test_command="make test",
+    )
     state = PipelineState()
     state.verify_failures = [{"stale": "failure"}]
     tracker = _tracker(tmp_path)
@@ -76,8 +79,9 @@ def test_super_fast_falls_back_when_verification_fails(
         "auto_bug_fix.super_fast.runner.resolve_repository",
         return_value=_fast_run(ok=True),
     )
+    mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
     mocker.patch(
-        "auto_bug_fix.run_bug_fix.phase_4_verify",
+        "auto_bug_fix.run_bug_fix.phase_4a_build_recovery",
         side_effect=PipelineEscalation("build failed"),
     )
 
@@ -94,7 +98,45 @@ def test_super_fast_falls_back_when_verification_fails(
 
     assert not accepted
     assert state.verify_failures == []
-    assert any("verification failed" in item.label for item in state.dossier.items)
+    assert any("repair failed" in item.label for item in state.dossier.items)
+
+
+def test_super_fast_repairs_before_finalizing(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(
+        bug_cfg,
+        super_fast=True,
+        build_command="make",
+        test_command="make test",
+    )
+    state = PipelineState()
+    tracker = _tracker(tmp_path)
+    mocker.patch(
+        "auto_bug_fix.super_fast.runner.resolve_repository",
+        return_value=_fast_run(ok=True),
+    )
+    repair = mocker.patch(
+        "auto_bug_fix.run_bug_fix.phase_4a_build_recovery", return_value=None
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
+    mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="ctx")
+    finalize = mocker.patch(
+        "auto_bug_fix.run_bug_fix._finalize_resolution", return_value="resolved"
+    )
+
+    accepted = _try_super_fast_resolution(
+        config,
+        claude_cfg,
+        state,
+        tracker,
+        "fixsha",
+        "main commit",
+        [],
+        "basesha",
+    )
+
+    assert accepted
+    repair.assert_called_once()
+    finalize.assert_called_once()
 
 
 def test_super_fast_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):

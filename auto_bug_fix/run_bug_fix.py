@@ -5094,6 +5094,11 @@ def phase_4a_build_recovery(
         # does not report an untracked path — comparing only its output would
         # read that fix as "no changes" and abort before it is committed.
         pre_fix_dirt = _dirty_paths(config)
+        pre_fix_hashes = (
+            _hash_worktree_paths(config, sorted(pre_fix_dirt[0] | pre_fix_dirt[1]))
+            if pre_fix_dirt is not None
+            else None
+        )
 
         prompt = BuildErrorRecoveryPrompt(
             context=context,
@@ -5130,15 +5135,24 @@ def phase_4a_build_recovery(
             )
 
         post_fix_dirt = _dirty_paths(config)
+        post_fix_hashes = (
+            _hash_worktree_paths(config, sorted(post_fix_dirt[0] | post_fix_dirt[1]))
+            if post_fix_dirt is not None
+            else None
+        )
         if (
             pre_fix_dirt is not None
             and post_fix_dirt is not None
             and post_fix_dirt == pre_fix_dirt
+            and post_fix_hashes == pre_fix_hashes
             and git_rev_parse(config.repo_path, "HEAD") == head_before_agent
         ):
             # Both readings are needed: an agent that committed for itself
             # leaves the same clean worktree as one that did nothing, and
-            # treating that as CANNOT_FIX aborts a run that has work.
+            # treating that as CANNOT_FIX aborts a run that has work.  The
+            # path set alone is not enough: a recovery edit often changes a
+            # file that was already dirty (for example a prior resolver's
+            # candidate), so compare content hashes too.
             raise PipelineEscalation(
                 "Phase 4a: agent made no changes — likely CANNOT_FIX"
             )
@@ -6425,24 +6439,40 @@ def _try_super_fast_resolution(
             "Phase 2+3a",
         )
 
-        # The fast path only validated the text contract.  Run the normal
-        # build/test check before committing its tree; a failure here is
-        # the signal to fall back to the established resolver.
-        try:
-            phase_4_verify(config, state)
-        except PipelineEscalation as exc:
-            state.verify_failures.clear()
-            if tracker:
-                tracker.record_gate("super_fast_resolution", "fallback_verification")
-                tracker.record_gate("resolution_mode", "super_fast_fallback")
-            state.dossier.add(
-                "Super-fast verification failed",
-                str(exc),
-                "Phase 2+3a",
-            )
-            return False
-
         fix_diff = _compute_fix_diff(config, commit)
+        if _has_build_or_test_commands(config):
+            # A failing build must improve the fast candidate, not discard it.
+            # Phase 4a runs the project's build/test commands and lets the
+            # recovery agent adapt the code in place; the frozen-base reset is
+            # reached only if this bounded loop also fails.
+            repair_start = time.monotonic()
+            try:
+                phase_4a_build_recovery(config, claude_config, state, tracker, fix_diff)
+                if tracker:
+                    tracker.record_gate(
+                        "super_fast_repair_seconds",
+                        f"{time.monotonic() - repair_start:.1f}",
+                    )
+                    tracker.record_gate("super_fast_repair", "passed")
+            except PipelineEscalation as exc:
+                state.verify_failures.clear()
+                if tracker:
+                    tracker.record_gate(
+                        "super_fast_repair_seconds",
+                        f"{time.monotonic() - repair_start:.1f}",
+                    )
+                    tracker.record_gate("super_fast_repair", "failed")
+                    tracker.record_gate("super_fast_resolution", "fallback_repair")
+                    tracker.record_gate("resolution_mode", "super_fast_fallback")
+                state.dossier.add(
+                    "Super-fast repair failed",
+                    str(exc),
+                    "Phase 2+3a",
+                )
+                return False
+        elif tracker:
+            tracker.record_gate("super_fast_repair", "skipped")
+
         context = create_context_str(claude_config, config)
         _chunk_effort, _chunk_profile = _resolution_effort_override(
             claude_config, config

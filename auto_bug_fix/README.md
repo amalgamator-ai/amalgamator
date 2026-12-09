@@ -93,13 +93,20 @@ Phase 3a.1, Phase 3a.2, Phase 4, Phase 4.5, and Phase 5 unchanged:
 cherry-pick
   → mechanical apply
   → super-fast hunk resolution
-  → build/test check
-      ├── pass → commit → Phase 3a.1 / 3a.2
-      └── fail → reset → existing resolver → Phase 3a.1 / 3a.2
+  → build/test
+      ├── pass → Phase 3a.1 → Phase 3a.2
+      └── fail → bounded Phase 4a repair on the fast candidate
+                   ├── pass → Phase 3a.1 → Phase 3a.2
+                   └── fail → reset to frozen base → existing resolver
+                               → Phase 3a.1 → Phase 3a.2
   → Phase 4 build/test
   → Phase 4.5 equivalence
   → Phase 5 dossier
 ```
+
+A failed build improves the fast candidate in place; the frozen-base reset is
+only the last resort after the bounded repair loop also fails. The existing
+post-resolution check and blind review then evaluate a buildable candidate.
 
 Triage, prerequisite discovery, test port, baseline/RED and their prompts do not
 run in this mode.
