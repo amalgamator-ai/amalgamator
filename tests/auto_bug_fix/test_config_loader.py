@@ -259,21 +259,21 @@ def test_triage_effort_rejects_non_string_value():
         parse_bug_fix_config(_triage_cfg({"triage_effort": True}))
 
 
-def test_super_fast_advanced_flag_defaults_off():
+def test_turbo_advanced_flag_defaults_off():
     parsed, _, _ = parse_bug_fix_config(_triage_cfg())
-    assert not parsed.super_fast
+    assert not parsed.turbo
 
 
-def test_super_fast_advanced_flag_parses_true():
-    parsed, _, _ = parse_bug_fix_config(_triage_cfg({"super_fast": True}))
-    assert parsed.super_fast
+def test_turbo_advanced_flag_parses_true():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg({"turbo": True}))
+    assert parsed.turbo
 
 
-def test_super_fast_rejects_commit_series_mode():
-    with pytest.raises(ConfigError, match="super_fast.*series"):
+def test_turbo_rejects_commit_series_mode():
+    with pytest.raises(ConfigError, match="turbo.*series"):
         parse_bug_fix_config(
             _triage_cfg(
-                {"super_fast": True},
+                {"turbo": True},
                 fix={"commit": "merge123", "commits": ["abc123", "def456"]},
             )
         )

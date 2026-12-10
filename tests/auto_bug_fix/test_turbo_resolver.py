@@ -3,8 +3,8 @@
 
 import pytest
 
-from auto_bug_fix.super_fast.conflict import parse_conflicts
-from auto_bug_fix.super_fast.resolver import (
+from auto_bug_fix.turbo.conflict import parse_conflicts
+from auto_bug_fix.turbo.resolver import (
     CODE_START,
     PATCH_START,
     RESULT_END,

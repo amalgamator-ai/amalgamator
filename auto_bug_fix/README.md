@@ -59,14 +59,14 @@ generated headers, lock files and build output. Documentation, CI config, fuzz
 harnesses, tests and generator scripts are ported with the fix, in single-commit
 and series mode alike.
 
-### Super-fast conflict path
+### Turbo conflict path
 
 For a repository that is already conflicted — or one where a fix should be
 cherry-picked and resolved without the full phase pipeline — use the separate
-fast entry point:
+turbo entry point:
 
 ```bash
-python -m auto_bug_fix.run_super_fast \
+python -m auto_bug_fix.run_turbo \
   --repo /path/to/repo --fix <commit> --model <model> --write
 ```
 
@@ -78,22 +78,22 @@ fix does not touch are never taken from the incoming side. It writes a file only
 when every conflict in that file is valid. The resolver itself does not build,
 test, or commit a resolution; `--fix` mutates the repository (and may create a
 clean cherry-pick commit), so it requires `--write`. See
-[super_fast/README.md](super_fast/README.md).
+[turbo/README.md](turbo/README.md).
 
-The same fast layer can be enabled inside the full pipeline:
+The same turbo resolver can be enabled inside the full pipeline:
 
 ```yaml
 advanced:
-  super_fast: true
+  turbo: true
 ```
 
 In this mode the pipeline **skips Phase 0 through Phase 1.5** and starts at
-the cherry-pick. It runs the mechanical pass, the fast hunk resolver, and a
+the cherry-pick. It runs the mechanical pass, the turbo resolver, and a
 build/test check. The explicit operator allowlist is applied directly to the
 state, and an empty/already-applied cherry-pick stops with `PipelineStop`
-instead of entering force-resolve and Phase 4b. The fast candidate is committed
+instead of entering force-resolve and Phase 4b. The turbo candidate is committed
 as the normal `Port` commit before Phase 4a, so a repair is a separate fixup
-instead of becoming the port itself. A failed build improves the fast candidate
+instead of becoming the port itself. A failed build improves the turbo candidate
 in place; the frozen-base reset is only the last resort after the bounded repair
 loop also fails. Either path continues through Phase 3a.1, Phase 3a.2, Phase 4,
 Phase 4.5, and Phase 5:
@@ -101,11 +101,11 @@ Phase 4.5, and Phase 5:
 ```text
 cherry-pick
   → mechanical apply
-  → super-fast hunk resolution
+  → turbo hunk resolution
   → Port … commit
   → build/test
       ├── pass → Phase 3a.1 → Phase 3a.2
-      └── fail → bounded Phase 4a repair on the fast candidate
+      └── fail → bounded Phase 4a repair on the turbo candidate
                    ├── pass → Phase 3a.1 → Phase 3a.2
                    └── fail → reset to frozen base → existing resolver
                                → Phase 3a.1 → Phase 3a.2
@@ -119,7 +119,7 @@ finalization did not change the tree; otherwise it runs again. This mode does
 not run Phase 0 triage, the Phase 1 baseline, semantic triage, prerequisite
 discovery, test port, or RED, so a pre-existing failure can still look new to
 Phase 4a. Commit-series mode (`fix.commits`) rejects
-`advanced.super_fast` at config load because the fast path's per-commit repair
+`advanced.turbo` at config load because the turbo path's per-commit repair
 lifecycle is not defined for a series.
 
 ### Deterministic safety nets (Phase 3a)

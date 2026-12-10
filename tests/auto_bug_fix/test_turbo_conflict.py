@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-from auto_bug_fix.super_fast.conflict import (
+from auto_bug_fix.turbo.conflict import (
     ConflictParseError,
     apply_resolutions,
     check_resolution,

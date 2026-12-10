@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Small, validated per-hunk resolution for the super-fast path.
+"""Small, validated per-hunk resolution for the turbo path.
 
 A resolver receives one conflict's preserved code and incoming patch, asks a
 model for the final patched code, and validates that the response kept the
@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from auto_bug_fix.super_fast.conflict import (
+from auto_bug_fix.turbo.conflict import (
     Conflict,
     ResolutionCheck,
     apply_resolutions,

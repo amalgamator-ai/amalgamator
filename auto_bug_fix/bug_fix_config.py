@@ -86,10 +86,10 @@ class BugFixConfig:
     # Skip Phase 0 through Phase 1.5 and start at the cherry-pick.  The
     # explicit operator allowlist is applied directly; an empty/already-applied
     # pick stops cheaply instead of entering force-resolve.  A failed build
-    # repairs the fast candidate in place; the established resolver is the last
+    # repairs the turbo candidate in place; the established resolver is the last
     # resort after that bounded repair also fails.  Single-commit fixes only;
     # fix.commits series mode rejects this flag.
-    super_fast: bool = False
+    turbo: bool = False
     # Collapse semantic triage, prerequisite porting, and test port into one
     # pre-RED agent session with deterministic evidence and post-validation.
     fused_pre_red: bool = False

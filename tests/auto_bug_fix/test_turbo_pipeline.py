@@ -16,12 +16,12 @@ from auto_bug_fix.run_bug_fix import (
     _phase_4_can_reuse,
     _repair_touched_paths,
     _run_pipeline_phases,
-    _super_fast_complete,
-    _try_super_fast_resolution,
+    _try_turbo_resolution,
+    _turbo_complete,
     cherry_pick_and_resolve,
 )
-from auto_bug_fix.super_fast.runner import FileOutcome, SuperFastRun
 from auto_bug_fix.tracker import Tracker
+from auto_bug_fix.turbo.runner import FileOutcome, TurboRun
 
 
 def _tracker(tmp_path) -> Tracker:
@@ -33,7 +33,7 @@ def _tracker(tmp_path) -> Tracker:
     )
 
 
-def _fast_run(*, ok: bool) -> SuperFastRun:
+def _turbo_run(*, ok: bool) -> TurboRun:
     files = [
         FileOutcome(
             "f.c",
@@ -42,7 +42,7 @@ def _fast_run(*, ok: bool) -> SuperFastRun:
             error="" if ok else "context mismatch",
         )
     ]
-    return SuperFastRun(
+    return TurboRun(
         repo="/tmp/repo",
         model="test-model",
         dry_run=False,
@@ -57,23 +57,23 @@ def _gates(tracker: Tracker) -> dict[str, str]:
     return gates
 
 
-def _patch_fast_success(mocker):
+def _patch_turbo_success(mocker):
     return mocker.patch(
-        "auto_bug_fix.super_fast.runner.resolve_repository",
-        return_value=_fast_run(ok=True),
+        "auto_bug_fix.turbo.runner.resolve_repository",
+        return_value=_turbo_run(ok=True),
     )
 
 
-def _patch_fast_repo(mocker):
-    mocker.patch("auto_bug_fix.super_fast.runner.unmerged_paths", return_value=[])
+def _patch_turbo_repo(mocker):
+    mocker.patch("auto_bug_fix.turbo.runner.unmerged_paths", return_value=[])
     return mocker.patch(
         "auto_bug_fix.run_bug_fix._commit_port_resolution", return_value=True
     )
 
 
-def _call_fast(config, claude_cfg, state, tracker):
+def _call_turbo(config, claude_cfg, state, tracker):
     with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
-        return _try_super_fast_resolution(
+        return _try_turbo_resolution(
             config,
             claude_cfg,
             state,
@@ -85,67 +85,65 @@ def _call_fast(config, claude_cfg, state, tracker):
         )
 
 
-def test_super_fast_falls_back_when_fast_resolution_fails(
-    tmp_path, bug_cfg, claude_cfg, mocker
-):
-    config = replace(bug_cfg, super_fast=True)
+def test_turbo_falls_back_when_resolution_fails(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(bug_cfg, turbo=True)
     state = PipelineState()
     tracker = _tracker(tmp_path)
     mocker.patch(
-        "auto_bug_fix.super_fast.runner.resolve_repository",
-        return_value=_fast_run(ok=False),
+        "auto_bug_fix.turbo.runner.resolve_repository",
+        return_value=_turbo_run(ok=False),
     )
 
-    accepted = _call_fast(config, claude_cfg, state, tracker)
+    accepted = _call_turbo(config, claude_cfg, state, tracker)
 
     assert not accepted
     assert any("fallback" in item.content for item in state.dossier.items)
-    assert _gates(tracker)["super_fast_resolution"] == "fallback"
-    assert _gates(tracker)["resolution_mode"] == "super_fast_fallback"
+    assert _gates(tracker)["turbo_resolution"] == "fallback"
+    assert _gates(tracker)["resolution_mode"] == "turbo_fallback"
 
 
-def test_super_fast_falls_back_when_repair_fails(tmp_path, bug_cfg, claude_cfg, mocker):
+def test_turbo_falls_back_when_repair_fails(tmp_path, bug_cfg, claude_cfg, mocker):
     config = replace(
         bug_cfg,
-        super_fast=True,
+        turbo=True,
         build_command="make",
         test_command="make test",
     )
     state = PipelineState()
     state.verify_failures = [{"phase": "earlier", "build_output": "keep me"}]
     tracker = _tracker(tmp_path)
-    _patch_fast_success(mocker)
-    _patch_fast_repo(mocker)
+    _patch_turbo_success(mocker)
+    _patch_turbo_repo(mocker)
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
     mocker.patch(
         "auto_bug_fix.run_bug_fix.phase_4a_build_recovery",
         side_effect=PipelineEscalation("build failed"),
     )
 
-    accepted = _call_fast(config, claude_cfg, state, tracker)
+    accepted = _call_turbo(config, claude_cfg, state, tracker)
 
     assert not accepted
     assert state.verify_failures == [{"phase": "earlier", "build_output": "keep me"}]
-    assert _gates(tracker)["super_fast_repair"] == "failed"
-    assert _gates(tracker)["super_fast_resolution"] == "fallback_repair"
-    assert _gates(tracker)["resolution_mode"] == "super_fast_fallback"
-    assert any(item.label == "Super-fast fallback" for item in state.dossier.items)
+    assert _gates(tracker)["turbo_repair"] == "failed"
+    assert _gates(tracker)["turbo_resolution"] == "fallback_repair"
+    assert _gates(tracker)["resolution_mode"] == "turbo_fallback"
+    assert any(item.label == "Turbo fallback" for item in state.dossier.items)
 
 
-def test_super_fast_commits_port_before_repair_then_finalizes(
+def test_turbo_commits_port_before_repair_then_finalizes(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
     config = replace(
         bug_cfg,
-        super_fast=True,
+        turbo=True,
         build_command="make",
         test_command="make test",
     )
     state = PipelineState()
     tracker = _tracker(tmp_path)
     order: list[str] = []
-    _patch_fast_success(mocker)
-    mocker.patch("auto_bug_fix.super_fast.runner.unmerged_paths", return_value=[])
+    _patch_turbo_success(mocker)
+    mocker.patch("auto_bug_fix.turbo.runner.unmerged_paths", return_value=[])
     mocker.patch(
         "auto_bug_fix.run_bug_fix._commit_port_resolution",
         side_effect=lambda *_args, **_kwargs: order.append("commit") or True,
@@ -163,42 +161,42 @@ def test_super_fast_commits_port_before_repair_then_finalizes(
         side_effect=lambda *_args, **_kwargs: order.append("finalize") or "resolved",
     )
 
-    accepted = _call_fast(config, claude_cfg, state, tracker)
+    accepted = _call_turbo(config, claude_cfg, state, tracker)
 
     assert accepted
     assert order == ["commit", "repair", "finalize"]
-    assert _gates(tracker)["super_fast_port_commit"] == "created"
-    assert _gates(tracker)["super_fast_repair"] == "passed"
-    assert _gates(tracker)["resolution_mode"] == "super_fast"
+    assert _gates(tracker)["turbo_port_commit"] == "created"
+    assert _gates(tracker)["turbo_repair"] == "passed"
+    assert _gates(tracker)["resolution_mode"] == "turbo"
 
 
-def test_super_fast_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):
-    config = replace(bug_cfg, super_fast=True)
+def test_turbo_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(bug_cfg, turbo=True)
     state = PipelineState()
     tracker = _tracker(tmp_path)
-    _patch_fast_success(mocker)
-    _patch_fast_repo(mocker)
+    _patch_turbo_success(mocker)
+    _patch_turbo_repo(mocker)
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
     mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="ctx")
     finalize = mocker.patch(
         "auto_bug_fix.run_bug_fix._finalize_resolution", return_value="resolved"
     )
 
-    accepted = _call_fast(config, claude_cfg, state, tracker)
+    accepted = _call_turbo(config, claude_cfg, state, tracker)
 
     assert accepted
     finalize.assert_called_once()
-    assert _gates(tracker)["super_fast_repair"] == "skipped"
+    assert _gates(tracker)["turbo_repair"] == "skipped"
 
 
-def test_super_fast_does_not_swallow_pipeline_stop_from_finalize(
+def test_turbo_does_not_swallow_pipeline_stop_from_finalize(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
-    config = replace(bug_cfg, super_fast=True)
+    config = replace(bug_cfg, turbo=True)
     state = PipelineState()
     tracker = _tracker(tmp_path)
-    _patch_fast_success(mocker)
-    _patch_fast_repo(mocker)
+    _patch_turbo_success(mocker)
+    _patch_turbo_repo(mocker)
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
     mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="ctx")
     mocker.patch(
@@ -207,17 +205,17 @@ def test_super_fast_does_not_swallow_pipeline_stop_from_finalize(
     )
 
     with pytest.raises(PipelineStop):
-        _call_fast(config, claude_cfg, state, tracker)
+        _call_turbo(config, claude_cfg, state, tracker)
 
 
-def test_super_fast_does_not_re_resolve_after_finalize_escalation(
+def test_turbo_does_not_re_resolve_after_finalize_escalation(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
-    config = replace(bug_cfg, super_fast=True)
+    config = replace(bug_cfg, turbo=True)
     state = PipelineState()
     tracker = _tracker(tmp_path)
-    _patch_fast_success(mocker)
-    _patch_fast_repo(mocker)
+    _patch_turbo_success(mocker)
+    _patch_turbo_repo(mocker)
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
     mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="ctx")
     mocker.patch(
@@ -226,15 +224,15 @@ def test_super_fast_does_not_re_resolve_after_finalize_escalation(
     )
 
     with pytest.raises(PipelineEscalation):
-        _call_fast(config, claude_cfg, state, tracker)
+        _call_turbo(config, claude_cfg, state, tracker)
 
 
-def test_super_fast_pipeline_skips_phase_0_through_1_5(
+def test_turbo_pipeline_skips_phase_0_through_1_5(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
     config = replace(
         bug_cfg,
-        super_fast=True,
+        turbo=True,
         repo_path=str(tmp_path),
         build_dir=str(tmp_path),
         frozen_target_sha="basesha",
@@ -287,9 +285,9 @@ def test_super_fast_pipeline_skips_phase_0_through_1_5(
 
     cherry_pick.assert_called_once()
     assert run_tracker.outcome == "success"
-    assert _gates(run_tracker)["super_fast"] == "on"
+    assert _gates(run_tracker)["turbo"] == "on"
     assert state.allowed_modules == ["lib/url.c"]
-    assert any(item.label == "Super-fast mode" for item in state.dossier.items)
+    assert any(item.label == "Turbo mode" for item in state.dossier.items)
     assert any(item.label == "Operator allowlist" for item in state.dossier.items)
 
 
@@ -323,13 +321,13 @@ def _init_conflict_repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, fix
 
 
-def test_super_fast_fallback_aborts_resets_and_repicks_with_real_git(
+def test_turbo_fallback_aborts_resets_and_repicks_with_real_git(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
     repo, fix = _init_conflict_repo(tmp_path)
     config = replace(
         bug_cfg,
-        super_fast=True,
+        turbo=True,
         repo_path=str(repo),
         build_dir=str(repo),
         source_branch="fix",
@@ -340,9 +338,7 @@ def test_super_fast_fallback_aborts_resets_and_repicks_with_real_git(
     )
     state = PipelineState()
     tracker = _tracker(tmp_path)
-    mocker.patch(
-        "auto_bug_fix.run_bug_fix._try_super_fast_resolution", return_value=False
-    )
+    mocker.patch("auto_bug_fix.run_bug_fix._try_turbo_resolution", return_value=False)
     mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="context")
     mocker.patch("auto_bug_fix.run_bug_fix._phase_config", return_value=claude_cfg)
     mocker.patch(
@@ -400,7 +396,7 @@ def test_empty_pick_stops_instead_of_escalating_to_force_resolve(tmp_path, bug_c
 
     config = replace(
         bug_cfg,
-        super_fast=True,
+        turbo=True,
         repo_path=str(repo),
         build_dir=str(repo),
         source_branch="fix",
@@ -444,7 +440,7 @@ def test_clean_untracked_fix_paths_only_removes_blockers(tmp_path):
     assert (repo / "keep-me.txt").exists()
 
 
-def test_super_fast_complete_records_token_usage(tmp_path, claude_cfg, mocker):
+def test_turbo_complete_records_token_usage(tmp_path, claude_cfg, mocker):
     tracker = _tracker(tmp_path)
     result = mocker.Mock(
         text="resolved",
@@ -453,7 +449,7 @@ def test_super_fast_complete_records_token_usage(tmp_path, claude_cfg, mocker):
         model="test-model",
     )
     mocker.patch("common.llm_client.completion", return_value=result)
-    complete = _super_fast_complete(claude_cfg, tracker)
+    complete = _turbo_complete(claude_cfg, tracker)
 
     with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
         assert complete("prompt") == "resolved"
@@ -469,7 +465,7 @@ def test_phase_4_reuse_requires_a_verified_unchanged_tree_and_no_lint(
     state = PipelineState()
     assert not _phase_4_can_reuse(bug_cfg, state)
 
-    state.super_fast_phase4_reuse = True
+    state.turbo_phase4_reuse = True
     assert _phase_4_can_reuse(bug_cfg, state)
 
     assert not _phase_4_can_reuse(replace(bug_cfg, lint_command="make lint"), state)

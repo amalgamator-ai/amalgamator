@@ -3,7 +3,7 @@
 
 """Locate and apply a unified patch when its context has moved.
 
-The fast resolver starts from Git's conflict state, but a patch's context can
+The turbo resolver starts from Git's conflict state, but a patch's context can
 be displaced by unrelated changes on the target branch.  This module finds the
 one exact, byte-for-byte location of each hunk and splices only the lines the
 patch changes.  Target lines the fix does not touch are copied from the target

@@ -1,6 +1,6 @@
-# Super-fast conflict resolution
+# Turbo conflict resolution
 
-`super-fast` is a small, standalone path for getting a conflicted worktree to
+`turbo` is a small, standalone path for getting a conflicted worktree to
 a clean, reviewable state quickly. It is deliberately narrower than the full
 backport pipeline:
 
@@ -17,13 +17,13 @@ equivalence. Those remain the caller's responsibility. (`--fix` may create a
 clean cherry-pick commit or leave a conflicting pick in progress; that is the
 Git operation, not a resolution commit.)
 
-The package also backs the pipeline's `advanced.super_fast: true` mode. There,
+The package also backs the pipeline's `advanced.turbo: true` mode. There,
 the pipeline skips Phase 0 through Phase 1.5, starts at the cherry-pick, runs
-the mechanical pass and this fast resolver, and commits the candidate as the
+the mechanical pass and this turbo resolver, and commits the candidate as the
 normal `Port` commit. The explicit operator allowlist is applied directly; an
 empty/already-applied cherry-pick stops with `PipelineStop` instead of entering
 force-resolve and Phase 4b. Build/test then runs. A failed build enters the
-bounded Phase 4a repair loop on the fast candidate itself; only a failed repair
+bounded Phase 4a repair loop on the turbo candidate itself; only a failed repair
 resets to the frozen base and uses the established resolver. Either path
 continues through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5
 steps.
@@ -41,7 +41,7 @@ steps.
 Resolve an existing conflict:
 
 ```bash
-python -m auto_bug_fix.run_super_fast \
+python -m auto_bug_fix.run_turbo \
   --repo /path/to/repo \
   --model openai/model-name \
   --write
@@ -50,7 +50,7 @@ python -m auto_bug_fix.run_super_fast \
 Apply a fix first, then resolve:
 
 ```bash
-python -m auto_bug_fix.run_super_fast \
+python -m auto_bug_fix.run_turbo \
   --repo /path/to/repo \
   --fix <commit> \
   --model openai/model-name \
@@ -60,7 +60,7 @@ python -m auto_bug_fix.run_super_fast \
 Use the same model registry as the pipeline:
 
 ```bash
-python -m auto_bug_fix.run_super_fast \
+python -m auto_bug_fix.run_turbo \
   --repo /path/to/repo \
   --models /path/to/models.yaml \
   --profile deepseek41 \
@@ -128,5 +128,5 @@ Useful options:
   pre-existing test failure can look new to Phase 4a. An already-applied fix is
   detected by the empty cherry-pick result, not by a pre-pick patch-id check.
 - Commit-series mode (`fix.commits`) is rejected with
-  `advanced.super_fast: true`; the per-commit repair lifecycle is not defined
+  `advanced.turbo: true`; the per-commit repair lifecycle is not defined
   for a series.

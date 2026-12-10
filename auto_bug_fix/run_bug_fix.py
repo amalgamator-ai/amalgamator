@@ -752,12 +752,12 @@ class PipelineState:
     # Set when the single-session resolver completed the resolution, internal
     # review, and regeneration; Phase 3b is then skipped.
     fused_resolution_ran: bool = False
-    # Super-fast Phase 4a verified this exact tree.  If finalization did not
+    # Turbo Phase 4a verified this exact tree.  If finalization did not
     # amend it, Phase 4 can reuse the result instead of paying for the same
     # build and tests twice.
-    super_fast_verified_head: str = ""
-    super_fast_verified_clean: bool = False
-    super_fast_phase4_reuse: bool = False
+    turbo_verified_head: str = ""
+    turbo_verified_clean: bool = False
+    turbo_phase4_reuse: bool = False
 
 
 def phase_0_triage(
@@ -3574,7 +3574,7 @@ def _run_build_and_test(
 def _record_allowlist_advisories(config: BugFixConfig, state: PipelineState) -> None:
     """Log the advisory allowlist and test-file-veto checks.
 
-    Split out of ``_run_build_and_test`` so the super-fast Phase 4 reuse path
+    Split out of ``_run_build_and_test`` so the turbo Phase 4 reuse path
     keeps the same evidence without rerunning the build and tests.
     """
 
@@ -6079,7 +6079,7 @@ def _apply_cherry_pick(
 
     if best_strategy is None:
         # An empty pick is the cheap "nothing to do" case.  Without this,
-        # super-fast (which skips Phase 0's forward patch-id check) would fall
+        # turbo (which skips Phase 0's forward patch-id check) would fall
         # into force-resolve and a Phase 4b agent loop for an already-applied
         # fix.  The ancestry check also covers a fix that is already in HEAD's
         # history but whose pick is empty for another reason.
@@ -6419,13 +6419,11 @@ def _prune_batch_skipped(
             os.remove(target)
 
 
-def _super_fast_complete(
-    claude_config: ClaudeConfig, tracker=None
-) -> Callable[[str], str]:
+def _turbo_complete(claude_config: ClaudeConfig, tracker=None) -> Callable[[str], str]:
     """One direct completion call for a small conflict replacement.
 
     The per-hunk calls are part of the cherry-pick phase, so their token usage
-    belongs in the tracker.  Without this, super-fast cost never appears in the
+    belongs in the tracker.  Without this, turbo cost never appears in the
     run summary.  A bounded timeout stops one stuck request from inheriting
     LiteLLM's multi-hour default.
     """
@@ -6445,7 +6443,7 @@ def _super_fast_complete(
         )
         if tracker is not None:
             tracker.record_query(
-                "super_fast_hunk",
+                "turbo_hunk",
                 start,
                 time.monotonic(),
                 input_tokens=result.input_tokens,
@@ -6466,7 +6464,7 @@ def _commit_port_resolution(
 ) -> bool:
     """Commit the resolved port before any verification runs.
 
-    The fast resolver stages files but does not commit.  If Phase 4a then runs
+    The turbo resolver stages files but does not commit.  If Phase 4a then runs
     while the cherry-pick is still open, its recovery commit becomes the port
     itself and is titled ``fixup``.  Concluding the cherry-pick with the normal
     ``Port`` commit first keeps the repair commit separate and keeps the
@@ -6486,7 +6484,7 @@ def _commit_port_resolution(
     )
     if git_rev_parse(repo, "HEAD") == base_head:
         log.warning(
-            "%s: fast resolution commit did not move HEAD "
+            "%s: turbo resolution commit did not move HEAD "
             "(empty resolution or a rejecting commit hook)",
             label,
         )
@@ -6494,7 +6492,7 @@ def _commit_port_resolution(
     return True
 
 
-def _try_super_fast_resolution(
+def _try_turbo_resolution(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
     state: PipelineState,
@@ -6504,9 +6502,9 @@ def _try_super_fast_resolution(
     conflict_summary_parts: list[str],
     base_head: str,
 ) -> bool:
-    """Resolve remaining conflicts with the fast path, then verify and finalize.
+    """Resolve remaining conflicts with the turbo path, then verify and finalize.
 
-    Returns ``True`` only after the fast resolution passed the normal build and
+    Returns ``True`` only after the turbo resolution passed the normal build and
     test check and the existing post-resolution review completed.  A failure in
     resolution or build/test repair returns ``False`` so the caller can reset
     and use the established resolver.  Finalization is deliberately outside
@@ -6514,7 +6512,7 @@ def _try_super_fast_resolution(
     pipeline's decision, not a reason to discard and re-resolve the candidate.
     """
 
-    from auto_bug_fix.super_fast.runner import resolve_repository, unmerged_paths
+    from auto_bug_fix.turbo.runner import resolve_repository, unmerged_paths
 
     verify_failures_before = list(state.verify_failures)
 
@@ -6536,19 +6534,19 @@ def _try_super_fast_resolution(
             ]
         if tracker:
             tracker.record_gate(
-                "super_fast_resolution",
+                "turbo_resolution",
                 "fallback_repair" if repair_failed else "fallback",
             )
-            tracker.record_gate("resolution_mode", "super_fast_fallback")
+            tracker.record_gate("resolution_mode", "turbo_fallback")
         detail = f"{type(exc).__name__}: {exc}" if exc is not None else reason
-        state.dossier.add("Super-fast fallback", detail, "Phase 2+3a")
+        state.dossier.add("Turbo fallback", detail, "Phase 2+3a")
         return False
 
-    fast_start = time.monotonic()
+    turbo_start = time.monotonic()
     try:
-        fast_run = resolve_repository(
+        turbo_run = resolve_repository(
             config.repo_path,
-            _super_fast_complete(claude_config, tracker),
+            _turbo_complete(claude_config, tracker),
             model=claude_config.model,
             write=True,
             use_locator=True,
@@ -6560,77 +6558,77 @@ def _try_super_fast_resolution(
     except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
         if tracker:
             tracker.record_gate(
-                "super_fast_seconds",
-                f"{time.monotonic() - fast_start:.1f}",
+                "turbo_seconds",
+                f"{time.monotonic() - turbo_start:.1f}",
             )
-        log.warning("%s: super-fast resolution failed: %s", label, exc)
-        return fallback("fast resolution raised", exc=exc)
+        log.warning("%s: turbo resolution failed: %s", label, exc)
+        return fallback("turbo resolution raised", exc=exc)
 
     if tracker:
         tracker.record_gate(
-            "super_fast_seconds",
-            f"{time.monotonic() - fast_start:.1f}",
+            "turbo_seconds",
+            f"{time.monotonic() - turbo_start:.1f}",
         )
         tracker.record_gate(
-            "super_fast_conflicts",
-            str(sum(item.conflicts for item in fast_run.files)),
+            "turbo_conflicts",
+            str(sum(item.conflicts for item in turbo_run.files)),
         )
         tracker.record_gate(
-            "super_fast_resolution",
-            "resolved" if fast_run.ok else "fallback",
+            "turbo_resolution",
+            "resolved" if turbo_run.ok else "fallback",
         )
         tracker.record_gate(
             "resolution_mode",
-            "super_fast" if fast_run.ok else "super_fast_fallback",
+            "turbo" if turbo_run.ok else "turbo_fallback",
         )
         model_calls = sum(
             1
-            for item in fast_run.files
+            for item in turbo_run.files
             for provenance in item.provenance
             if not provenance.endswith(":locator")
         )
-        tracker.record_gate("super_fast_model_calls", str(model_calls))
+        tracker.record_gate("turbo_model_calls", str(model_calls))
 
-    if not fast_run.ok:
+    if not turbo_run.ok:
         detail = "; ".join(
-            f"{item.path}: {item.error or item.status}" for item in fast_run.files
+            f"{item.path}: {item.error or item.status}" for item in turbo_run.files
         )
         state.dossier.add(
-            "Super-fast resolution",
+            "Turbo resolution",
             f"fallback: {detail or 'incomplete'}",
             "Phase 2+3a",
         )
         diagnostics = [
-            diagnostic for item in fast_run.files for diagnostic in item.diagnostics
+            diagnostic for item in turbo_run.files for diagnostic in item.diagnostics
         ]
         if diagnostics:
             state.dossier.add(
-                "Super-fast diagnostics",
+                "Turbo diagnostics",
                 "\n\n".join(diagnostics),
                 "Phase 2+3a",
             )
-        return fallback(f"fast resolution incomplete: {detail or 'incomplete'}")
+        return fallback(f"turbo resolution incomplete: {detail or 'incomplete'}")
 
     state.dossier.add(
-        "Super-fast resolution",
+        "Turbo resolution",
         "\n".join(
             f"{item.path}: {item.status}"
             + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
-            for item in fast_run.files
+            for item in turbo_run.files
         ),
         "Phase 2+3a",
     )
 
     if unmerged_paths(config.repo_path):
-        return fallback("fast resolution left unmerged paths")
+        return fallback("turbo resolution left unmerged paths")
 
-    conflict_summary_parts.append("Super-fast hunk resolution")
+    conflict_summary_parts.append("Turbo hunk resolution")
     if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
-        return fallback("could not commit the fast port before build/test repair")
+        return fallback("could not commit the turbo port before build/test repair")
     if tracker:
-        tracker.record_gate("super_fast_port_commit", "created")
+        tracker.record_gate("turbo_port_commit", "created")
     state.dossier.add(
-        "Super-fast port commit",
+        "Turbo port commit",
         "Committed before build/test repair, so a Phase 4a recovery commit is "
         "a separate fixup rather than the port itself.",
         "Phase 2+3a",
@@ -6644,7 +6642,7 @@ def _try_super_fast_resolution(
         return fallback("could not compute the fix diff", exc=exc)
 
     if _has_build_or_test_commands(config):
-        # A failing build must improve the fast candidate, not discard it.
+        # A failing build must improve the turbo candidate, not discard it.
         # Phase 4a runs the project's build/test commands and lets the
         # recovery agent adapt the code in place; the frozen-base reset is
         # reached only if this bounded loop also fails.
@@ -6656,10 +6654,10 @@ def _try_super_fast_resolution(
         except PipelineEscalation as exc:
             if tracker:
                 tracker.record_gate(
-                    "super_fast_repair_seconds",
+                    "turbo_repair_seconds",
                     f"{time.monotonic() - repair_start:.1f}",
                 )
-                tracker.record_gate("super_fast_repair", "failed")
+                tracker.record_gate("turbo_repair", "failed")
             return fallback(
                 f"build/test repair failed: {exc}",
                 repair_failed=True,
@@ -6668,10 +6666,10 @@ def _try_super_fast_resolution(
         except Exception as exc:  # noqa: BLE001
             if tracker:
                 tracker.record_gate(
-                    "super_fast_repair_seconds",
+                    "turbo_repair_seconds",
                     f"{time.monotonic() - repair_start:.1f}",
                 )
-                tracker.record_gate("super_fast_repair", "failed")
+                tracker.record_gate("turbo_repair", "failed")
             return fallback(
                 f"build/test repair raised: {exc}",
                 repair_failed=True,
@@ -6680,14 +6678,14 @@ def _try_super_fast_resolution(
         else:
             if tracker:
                 tracker.record_gate(
-                    "super_fast_repair_seconds",
+                    "turbo_repair_seconds",
                     f"{time.monotonic() - repair_start:.1f}",
                 )
-                tracker.record_gate("super_fast_repair", "passed")
-            state.super_fast_verified_head = git_rev_parse(config.repo_path, "HEAD")
-            state.super_fast_verified_clean = not git_status_porcelain(config.repo_path)
+                tracker.record_gate("turbo_repair", "passed")
+            state.turbo_verified_head = git_rev_parse(config.repo_path, "HEAD")
+            state.turbo_verified_clean = not git_status_porcelain(config.repo_path)
     elif tracker:
-        tracker.record_gate("super_fast_repair", "skipped")
+        tracker.record_gate("turbo_repair", "skipped")
 
     context = create_context_str(claude_config, config)
     _chunk_effort, _chunk_profile = _resolution_effort_override(claude_config, config)
@@ -6714,16 +6712,16 @@ def _try_super_fast_resolution(
         fix_diff,
         context,
     )
-    state.super_fast_phase4_reuse = (
-        state.super_fast_verified_clean
-        and bool(state.super_fast_verified_head)
-        and git_rev_parse(config.repo_path, "HEAD") == state.super_fast_verified_head
+    state.turbo_phase4_reuse = (
+        state.turbo_verified_clean
+        and bool(state.turbo_verified_head)
+        and git_rev_parse(config.repo_path, "HEAD") == state.turbo_verified_head
         and not git_status_porcelain(config.repo_path)
     )
     if tracker:
         tracker.record_gate(
-            "super_fast_phase4_reuse",
-            "yes" if state.super_fast_phase4_reuse else "no",
+            "turbo_phase4_reuse",
+            "yes" if state.turbo_phase4_reuse else "no",
         )
     return True
 
@@ -6756,8 +6754,8 @@ def cherry_pick_and_resolve(
         config, state, tracker, commit, label, uu_files, conflict_summary_parts
     )
 
-    if uu_files and config.super_fast:
-        if _try_super_fast_resolution(
+    if uu_files and config.turbo:
+        if _try_turbo_resolution(
             config,
             claude_config,
             state,
@@ -6769,13 +6767,13 @@ def cherry_pick_and_resolve(
         ):
             return "resolved"
         log.warning(
-            "%s: super-fast resolution did not verify — falling back to the "
+            "%s: turbo resolution did not verify — falling back to the "
             "established resolver",
             label,
         )
         state.dossier.add(
-            "Super-fast fallback",
-            "Fast resolution or its verification failed; resetting to the "
+            "Turbo fallback",
+            "Turbo resolution or its verification failed; resetting to the "
             "frozen base and using the established resolver.",
             "Phase 2+3a",
         )
@@ -6875,7 +6873,7 @@ def cherry_pick_and_resolve(
 
     if tracker:
         # The established per-chunk resolver is now responsible for the
-        # candidate.  Do not leave the fallback mode crediting super-fast for
+        # candidate.  Do not leave the fallback mode crediting turbo for
         # a tree it did not produce.
         tracker.record_gate("resolution_mode", "per_chunk")
 
@@ -7324,7 +7322,7 @@ def _is_followup_target(repo_path: str, commit: str, state: PipelineState) -> bo
 def _repair_touched_paths(repo: str, base_head: str) -> set[str]:
     """Paths changed by commits after the first port commit.
 
-    The super-fast path commits the port first, then lets Phase 4a add repair
+    The turbo path commits the port first, then lets Phase 4a add repair
     fixups.  The deterministic formatting passes must not rewrite those files:
     a snap-back to source bytes can undo the exact target-API adaptation the
     repair just made.
@@ -7363,7 +7361,7 @@ def _finalize_resolution(
     repo = config.repo_path
 
     # The resolution agent is instructed to commit; conclude the cherry-pick
-    # ourselves if it didn't.  The super-fast path has already done this before
+    # ourselves if it didn't.  The turbo path has already done this before
     # its build/test repair, so this is normally a no-op there.
     if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
         # Empty resolution or a rejecting commit hook — never amend or
@@ -7403,9 +7401,7 @@ def _finalize_resolution(
 
     changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
     packaging_only = _packaging_only(changed_files)
-    repair_paths = (
-        _repair_touched_paths(repo, base_head) if config.super_fast else set()
-    )
+    repair_paths = _repair_touched_paths(repo, base_head) if config.turbo else set()
     if repair_paths and state.dossier:
         state.dossier.add(
             "Post-passes protected build/test repair",
@@ -8106,13 +8102,13 @@ def _has_build_or_test_commands(config: BugFixConfig) -> bool:
 def _phase_4_can_reuse(config: BugFixConfig, state: PipelineState) -> bool:
     """True when Phase 4a verified this exact tree and no lint remains.
 
-    The fast path's Phase 4a runs build and tests; reusing that result avoids
+    The turbo path's Phase 4a runs build and tests; reusing that result avoids
     paying for the same commands twice.  Lint is not part of Phase 4a, so a
     configured lint command forces a fresh Phase 4.
     """
 
     return bool(
-        state.super_fast_phase4_reuse
+        state.turbo_phase4_reuse
         and not config.lint_command
         and not state.triage_assessment.get("lint_commands")
     )
@@ -9955,12 +9951,10 @@ def _run_pipeline_phases(
 
     assessment: dict = {}
     fused_pre_red_ok = False
-    if config.super_fast:
-        log.info(
-            "super-fast: skipping Phase 0 through Phase 1.5; starting at cherry-pick"
-        )
+    if config.turbo:
+        log.info("turbo: skipping Phase 0 through Phase 1.5; starting at cherry-pick")
         state.dossier.add(
-            "Super-fast mode",
+            "Turbo mode",
             "Phase 0 through Phase 1.5 skipped; starting at the cherry-pick. "
             "The operator allowlist is applied directly, and an empty/already-"
             "applied cherry-pick stops instead of entering force-resolve.",
@@ -9971,9 +9965,9 @@ def _run_pipeline_phases(
             state.dossier.add(
                 "Operator allowlist",
                 "\n".join(state.allowed_modules) or "(empty)",
-                "Super-fast mode",
+                "Turbo mode",
             )
-    if not config.super_fast:
+    if not config.turbo:
         with tracker.phase("Phase 0 — Triage"):
             triage_gates = phase_0_triage(config, claude_config, state)
             state.dossier.add("Triage result", str(triage_gates), "Phase 0")
@@ -10101,7 +10095,7 @@ def _run_pipeline_phases(
 
     cherry_pick_succeeded = False
     try:
-        if not config.super_fast:
+        if not config.turbo:
             prereqs = state.triage_assessment.get("prerequisites", [])
             portable_prereqs = [
                 p
@@ -10280,8 +10274,8 @@ def _run_pipeline_phases(
             _pre_cherry_pick_cleanup(config, state)
 
         with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
-            if config.super_fast:
-                tracker.record_gate("super_fast", "on")
+            if config.turbo:
+                tracker.record_gate("turbo", "on")
             files_to_skip = state.triage_assessment.get("files_to_skip", [])
             fix_commits = config.source_fix_commits or [config.source_fix_commit]
             cp_results: list[str] = []

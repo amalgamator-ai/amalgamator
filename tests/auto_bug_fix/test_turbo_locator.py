@@ -3,7 +3,7 @@
 
 import difflib
 
-from auto_bug_fix.super_fast.locator import (
+from auto_bug_fix.turbo.locator import (
     PatchParseError,
     locate_and_apply,
     parse_patch,

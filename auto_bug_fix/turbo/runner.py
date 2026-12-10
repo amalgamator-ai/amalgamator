@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Orchestration for the fast, validated conflict path.
+"""Orchestration for the turbo conflict path.
 
 The runner assumes a repository that is already in a conflicted state, or is
 given a commit to cherry-pick first.  It normalizes conflicts to Git's
@@ -20,13 +20,13 @@ from pathlib import Path
 
 from auto_bug_fix.git_tools import _run_git, git_cherry_pick
 from auto_bug_fix.mechanical import try_resolve_file
-from auto_bug_fix.super_fast.conflict import (
+from auto_bug_fix.turbo.conflict import (
     Conflict,
     ConflictParseError,
     parse_conflicts,
 )
-from auto_bug_fix.super_fast.locator import locate_and_apply
-from auto_bug_fix.super_fast.resolver import (
+from auto_bug_fix.turbo.locator import locate_and_apply
+from auto_bug_fix.turbo.resolver import (
     CompleteFn,
     HunkResolution,
     apply_resolution_batch,
@@ -48,8 +48,8 @@ class FileOutcome:
 
 
 @dataclass
-class SuperFastRun:
-    """Summary of one fast-path invocation."""
+class TurboRun:
+    """Summary of one turbo-path invocation."""
 
     repo: str
     fix: str = ""
@@ -165,7 +165,7 @@ def _diff3_from_index(repo: str, path: str) -> str | None:
             return None
         stages[stage] = result.stdout
 
-    with tempfile.TemporaryDirectory(prefix="super-fast-diff3-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="turbo-diff3-") as temp_dir:
         files: dict[int, str] = {}
         for stage, name in ((2, "ours"), (1, "base"), (3, "theirs")):
             target = os.path.join(temp_dir, name)
@@ -340,8 +340,8 @@ def resolve_repository(
     use_locator: bool = True,
     use_mechanical: bool = True,
     stop_on_failure: bool = False,
-) -> SuperFastRun:
-    """Resolve conflicts in *repo* with the fast path.
+) -> TurboRun:
+    """Resolve conflicts in *repo* with the turbo path.
 
     When ``fix`` is supplied the commit is cherry-picked first.  A clean pick
     returns a successful run without invoking the model.  Each remaining file
@@ -353,7 +353,7 @@ def resolve_repository(
     """
 
     repo = os.path.abspath(os.path.expanduser(repo))
-    run = SuperFastRun(repo=repo, fix=fix, model=model, dry_run=not write)
+    run = TurboRun(repo=repo, fix=fix, model=model, dry_run=not write)
     status = _run_git(repo, ["rev-parse", "--git-dir"])
     if not status.success:
         run.error = f"not a git repository: {repo}"
@@ -399,7 +399,7 @@ def resolve_after_pick(
     fix: str,
     complete: CompleteFn,
     **kwargs,
-) -> SuperFastRun:
+) -> TurboRun:
     """Convenience wrapper for the common apply-then-resolve flow."""
 
     return resolve_repository(repo, complete, fix=fix, **kwargs)

@@ -5,8 +5,8 @@ import subprocess
 from pathlib import Path
 
 from auto_bug_fix.git_tools import GitResult
-from auto_bug_fix.super_fast import runner
-from auto_bug_fix.super_fast.runner import resolve_repository, unmerged_paths
+from auto_bug_fix.turbo import runner
+from auto_bug_fix.turbo.runner import resolve_repository, unmerged_paths
 
 GOOD_RESPONSE = '<|patched_code|>\nvalue = "resolved"\n<|/patched_code|>\n'
 
@@ -306,7 +306,7 @@ def test_git_add_failure_is_reported(tmp_path, mocker):
             return GitResult(1, "", "simulated add failure")
         return real_run_git(repo_path, args)
 
-    mocker.patch("auto_bug_fix.super_fast.runner._run_git", side_effect=fail_add)
+    mocker.patch("auto_bug_fix.turbo.runner._run_git", side_effect=fail_add)
 
     run = resolve_repository(
         str(repo),

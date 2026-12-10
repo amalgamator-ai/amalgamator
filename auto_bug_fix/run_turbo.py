@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fast conflict-resolution entry point.
+"""Turbo conflict-resolution entry point.
 
 Usage:
-    python -m auto_bug_fix.run_super_fast --repo /path/to/repo \
+    python -m auto_bug_fix.run_turbo --repo /path/to/repo \
         --model openai/model-name --write
 
 The command resolves an existing conflicted worktree, or cherry-picks
@@ -23,7 +23,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from auto_bug_fix.super_fast.runner import resolve_repository
+from auto_bug_fix.turbo.runner import resolve_repository
 
 
 def _make_completer(
@@ -59,7 +59,7 @@ def _make_completer(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Resolve Git conflicts with a fast, validated path."
+        description="Resolve Git conflicts with the turbo path."
     )
     parser.add_argument(
         "--repo",
@@ -185,7 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps(run.as_dict(), indent=2))
     else:
-        print(f"super-fast: {run.repo}")
+        print(f"turbo: {run.repo}")
         if run.fix:
             print(f"  fix: {run.fix}")
         print(f"  mode: {'write' if run.dry_run is False else 'dry-run'}")

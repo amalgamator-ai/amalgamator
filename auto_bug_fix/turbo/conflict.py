@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Structured ``diff3`` conflict parsing for the fast resolution path.
+"""Structured ``diff3`` conflict parsing for the turbo resolution path.
 
 Git's ``diff3`` style exposes three sides of a conflict:
 
