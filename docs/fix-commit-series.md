@@ -33,8 +33,8 @@ existing series loop:
 - commits are applied one at a time (batching is disabled, because turbo's
   prompt assumes one fix diff);
 - each resolved commit is committed as a normal `Port` commit;
-- build/test and Phase 4a are deferred to the final Phase 4, or to the
-  per-cluster verify policy;
+- build/test and Phase 4a are deferred to the final Phase 4; cluster plan
+  `verify` predicates remain separate;
 - if turbo fails on a commit, the existing resolver handles that commit and
   the series continues.
 

@@ -13,6 +13,7 @@ validated replacement.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from auto_bug_fix.mechanical import try_resolve_file
 from auto_bug_fix.turbo.conflict import (
     Conflict,
     ConflictParseError,
+    contains_conflict_markers,
     parse_conflicts,
 )
 from auto_bug_fix.turbo.locator import locate_and_apply
@@ -99,6 +101,10 @@ class _PrepareResult:
     error: str = ""
 
 
+class ManualResolutionError(RuntimeError):
+    """The conflicted file contains edits that are not Git's own merge output."""
+
+
 def unmerged_paths(repo: str) -> list[str]:
     """Return paths Git currently reports as unmerged."""
 
@@ -144,14 +150,26 @@ def _write_text(path: str, text: str) -> None:
 
 
 def _has_conflict_markers(text: str) -> bool:
-    return "<<<<<<<" in text and ">>>>>>>" in text
+    return contains_conflict_markers(text)
 
 
-def _diff3_from_index(repo: str, path: str) -> str | None:
-    """Rebuild a diff3 conflict in memory from the index stages.
+_MARKER_LINE_RE = re.compile(r"^(?:<{7,}|={7,}|>{7,})(?:[ \t]|$)", re.MULTILINE)
 
-    Used for dry runs, where rewriting the worktree to add the ``|||||||``
-    section would violate the no-write contract.
+
+def _without_marker_lines(text: str) -> str:
+    """Conflict content with marker-label lines removed."""
+
+    return "\n".join(
+        line for line in text.splitlines() if not _MARKER_LINE_RE.match(line)
+    )
+
+
+def _merge_from_index(repo: str, path: str, *, diff3: bool) -> str | None:
+    """Rebuild a conflict in memory from the index stages.
+
+    ``diff3=False`` produces Git's default merge-style text, used to verify
+    that the worktree still contains Git's own conflict output before the
+    resolver rebuilds it with a base section.
     """
 
     stages: dict[int, bytes] = {}
@@ -165,36 +183,37 @@ def _diff3_from_index(repo: str, path: str) -> str | None:
             return None
         stages[stage] = result.stdout
 
-    with tempfile.TemporaryDirectory(prefix="turbo-diff3-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="turbo-merge-") as temp_dir:
         files: dict[int, str] = {}
         for stage, name in ((2, "ours"), (1, "base"), (3, "theirs")):
             target = os.path.join(temp_dir, name)
             Path(target).write_bytes(stages[stage])
             files[stage] = target
-        merged = subprocess.run(
-            [
-                "git",
-                "merge-file",
-                "-p",
-                "--diff3",
-                files[2],
-                files[1],
-                files[3],
-            ],
-            cwd=repo,
-            capture_output=True,
-        )
+        args = ["git", "merge-file", "-p"]
+        if diff3:
+            args.append("--diff3")
+        args += [files[2], files[1], files[3]]
+        merged = subprocess.run(args, cwd=repo, capture_output=True)
     if not merged.stdout.strip():
         return None
     return merged.stdout.decode("utf-8", "surrogateescape")
+
+
+def _diff3_from_index(repo: str, path: str) -> str | None:
+    return _merge_from_index(repo, path, diff3=True)
+
+
+def _merge_style_from_index(repo: str, path: str) -> str | None:
+    return _merge_from_index(repo, path, diff3=False)
 
 
 def _ensure_diff3(repo: str, path: str, text: str, *, write: bool) -> str:
     """Return *text* with ``diff3`` conflict markers.
 
     Git's default conflict style omits the base section the resolver needs.
-    In write mode the worktree is rebuilt with ``--conflict=diff3``; a dry run
-    rebuilds the same markers in memory and leaves the tree untouched.
+    Rebuilding it from the index would discard any hand resolution, so only do
+    that when the current content matches Git's own merge-style output.  A
+    dry run rebuilds the same markers in memory and leaves the tree untouched.
     """
 
     try:
@@ -205,6 +224,18 @@ def _ensure_diff3(repo: str, path: str, text: str, *, write: bool) -> str:
     if not _has_conflict_markers(text):
         return text
 
+    expected = _merge_style_from_index(repo, path)
+    if expected is None:
+        raise ManualResolutionError(
+            f"{path}: cannot verify Git's merge-style conflict text; "
+            "refusing to rebuild diff3 markers"
+        )
+    if _without_marker_lines(text) != _without_marker_lines(expected):
+        raise ManualResolutionError(
+            f"{path}: file contains manual conflict edits; "
+            "refusing to rebuild diff3 markers without discarding them"
+        )
+
     if write:
         result = _run_git(repo, ["checkout", "--conflict=diff3", "--", path])
         if result.success:
@@ -213,7 +244,11 @@ def _ensure_diff3(repo: str, path: str, text: str, *, write: bool) -> str:
                 return updated
 
     rebuilt = _diff3_from_index(repo, path)
-    return rebuilt if rebuilt is not None else text
+    if rebuilt is None:
+        raise ManualResolutionError(
+            f"{path}: could not rebuild diff3 markers from the index"
+        )
+    return rebuilt
 
 
 def _located_resolution(conflict: Conflict) -> HunkResolution | None:
@@ -252,6 +287,47 @@ def _failed_diagnostics(resolutions: list[HunkResolution]) -> list[str]:
     return diagnostics
 
 
+def _preflight_conflicts(
+    repo: str,
+    paths: list[str],
+    *,
+    context_lines: int,
+) -> list[FileOutcome]:
+    """Report paths turbo cannot resolve before any model call.
+
+    The integrated path falls back on any issue, so checking the unmerged set
+    first avoids resolving and staging text files that would be discarded.
+    """
+
+    issues: list[FileOutcome] = []
+    for path in paths:
+        text = _read_text(os.path.join(repo, path))
+        if text is None:
+            issues.append(
+                FileOutcome(path, "skipped", error="binary or unreadable file")
+            )
+            continue
+        if not _has_conflict_markers(text):
+            issues.append(
+                FileOutcome(
+                    path,
+                    "skipped",
+                    error="no conflict markers found (non-textual conflict)",
+                )
+            )
+            continue
+        try:
+            ensured = _ensure_diff3(repo, path, text, write=False)
+        except ManualResolutionError as exc:
+            issues.append(FileOutcome(path, "failed", error=str(exc)))
+            continue
+        try:
+            parse_conflicts(path, ensured, context_lines=context_lines)
+        except ConflictParseError as exc:
+            issues.append(FileOutcome(path, "failed", error=str(exc)))
+    return issues
+
+
 def _resolve_file(
     repo: str,
     path: str,
@@ -266,7 +342,10 @@ def _resolve_file(
     text = _read_text(abs_path)
     if text is None:
         return FileOutcome(path, "skipped", error="binary or unreadable file")
-    text = _ensure_diff3(repo, path, text, write=write)
+    try:
+        text = _ensure_diff3(repo, path, text, write=write)
+    except ManualResolutionError as exc:
+        return FileOutcome(path, "failed", error=str(exc))
     try:
         conflicts = parse_conflicts(path, text, context_lines=context_lines)
     except ConflictParseError as exc:
@@ -301,6 +380,10 @@ def _resolve_file(
                 f"{item.conflict.start_line}: {item.error or item.check.reason}"
                 for item in failed
             ),
+            provenance=[
+                f"{item.conflict.start_line}:{item.model or 'model'}"
+                for item in resolutions
+            ],
             diagnostics=_failed_diagnostics(resolutions),
         )
 
@@ -348,6 +431,7 @@ def resolve_repository(
     use_locator: bool = True,
     use_mechanical: bool = True,
     stop_on_failure: bool = False,
+    require_all_text: bool = False,
 ) -> TurboRun:
     """Resolve conflicts in *repo* with the turbo path.
 
@@ -358,6 +442,8 @@ def resolve_repository(
     ``stop_on_failure`` stops after the first file that cannot be resolved.
     The pipeline uses it because any failure triggers the established resolver,
     so sending every remaining file to the model would only spend tokens.
+    ``require_all_text`` preflights the unmerged set and returns before any
+    model call when a non-textual or manually edited conflict is present.
     """
 
     repo = os.path.abspath(os.path.expanduser(repo))
@@ -380,6 +466,17 @@ def resolve_repository(
     if not paths:
         run.clean = True
         return run
+
+    if require_all_text:
+        issues = _preflight_conflicts(repo, paths, context_lines=context_lines)
+        if issues:
+            run.files.extend(issues)
+            run.error = (
+                "turbo cannot resolve the full unmerged set: "
+                "non-textual or manually edited conflicts require the "
+                "established resolver"
+            )
+            return run
 
     for path in paths:
         if fix and use_mechanical:

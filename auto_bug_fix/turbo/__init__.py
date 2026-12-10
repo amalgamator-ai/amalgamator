@@ -14,6 +14,7 @@ from auto_bug_fix.turbo.conflict import (
     ResolutionCheck,
     apply_resolutions,
     check_resolution,
+    contains_conflict_markers,
     normalize_resolution,
     parse_conflicts,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "apply_resolutions",
     "build_prompt",
     "check_resolution",
+    "contains_conflict_markers",
     "extract_resolution",
     "locate_and_apply",
     "normalize_resolution",

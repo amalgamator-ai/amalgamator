@@ -381,6 +381,7 @@ from auto_bug_fix.git_tools import (
     COAUTHOR_TRAILERS as _COAUTHOR_TRAILERS,
 )
 from auto_bug_fix.git_tools import (
+    _pick_left_nothing_to_apply,
     _run_git,
     git_cat_file_exists,
     git_cherry_pick,
@@ -758,6 +759,18 @@ class PipelineState:
     turbo_verified_head: str = ""
     turbo_verified_clean: bool = False
     turbo_phase4_reuse: bool = False
+    # SHA of the Port commit produced by turbo for the current pick.  Empty
+    # after a turbo fallback, so the established resolver's commits are not
+    # mistaken for Phase 4a repair commits.
+    turbo_port_commit_sha: str = ""
+    # Series-mode counters; per-commit gate names are overwritten inside one
+    # cherry-pick phase, so aggregate them for the run summary.
+    turbo_series_attempts: int = 0
+    turbo_series_resolved: int = 0
+    turbo_series_fallback: int = 0
+    turbo_series_model_calls: int = 0
+    turbo_series_seconds: float = 0.0
+    turbo_series_port_commits: int = 0
 
 
 def phase_0_triage(
@@ -837,6 +850,48 @@ def phase_0_triage(
         state.allowed_modules = config.allowed_modules
 
     return {"forward_patch_id": "not_found", "ancestry": ancestry_status}
+
+
+def _scan_followup_fixes(
+    config: BugFixConfig,
+    state: PipelineState,
+    tracker,
+) -> None:
+    """Record upstream ``Fixes:`` commits that follow the ported fix.
+
+    Single-commit turbo skips Phase 0, but this is one ``git log --grep`` and
+    its result feeds the evidence report, the fallback prompt, and the human
+    dossier.  It must not depend on which phase is doing the triage.
+    """
+
+    if not config.evidence_checks:
+        return
+    try:
+        followup_ref = config.fix_upstream_ref or config.source_fix_commit
+        if git_rev_parse(config.repo_path, config.source_branch) != git_rev_parse(
+            config.repo_path, config.target_branch
+        ):
+            state.followup_fixes = scan_followup_fixes(
+                config.repo_path, followup_ref, config.source_branch
+            )
+        if state.followup_fixes:
+            state.followup_fixes_commit = git_rev_parse(
+                config.repo_path, config.source_fix_commit
+            )
+    except Exception as e:
+        log.warning("Follow-up fix scan failed: %s", e)
+    if state.followup_fixes:
+        log.info(
+            "Upstream has %d follow-up fixes to the ported commit",
+            len(state.followup_fixes),
+        )
+        state.dossier.add(
+            "Upstream follow-up fixes to the ported commit",
+            "\n".join(state.followup_fixes),
+            "Phase 0 — git log --grep 'Fixes:'",
+        )
+        if tracker:
+            tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
 
 
 def _diff_char_caps(config: BugFixConfig) -> tuple[int, int]:
@@ -1969,6 +2024,24 @@ def _discard_fused_session(repo: str, base_head: str) -> bool:
         )
         return False
     return True
+
+
+def _clean_new_untracked_paths(repo: str, before: set[str] | None) -> list[str]:
+    """Remove untracked paths created after *before*; preserve the rest."""
+
+    if before is None:
+        return []
+    current = set(_untracked_paths(repo))
+    new_paths = sorted(current - before)
+    if not new_paths:
+        return []
+    log.warning(
+        "Removing %d untracked path(s) created by the failed turbo/4a " "session: %s",
+        len(new_paths),
+        ", ".join(new_paths[:10]),
+    )
+    _run_git(repo, ["clean", "-fd", "--", *new_paths])
+    return new_paths
 
 
 def _clean_untracked_fix_paths(repo: str, commit: str) -> list[str]:
@@ -5049,6 +5122,31 @@ def _repair_known_formatter_failures(
     return remaining
 
 
+def _test_exit_counts_as_pass(
+    test_exit: int,
+    test_stdout: str,
+    test_stderr: str,
+    state: PipelineState,
+) -> bool:
+    """Shared build/test pass rule, including opaque non-zero exits.
+
+    A test command that exits non-zero with no parseable failures is a failure
+    unless the baseline failed the same opaque way.  The old Phase 4a loop used
+    this rule but the after-loop final check did not, so a final-attempt opaque
+    failure could be reported as a pass and reused by Phase 4.
+    """
+
+    if test_exit == TIMEOUT_EXIT_CODE:
+        return False
+    failures = parse_test_failures(test_stdout, test_stderr)
+    if failures:
+        passed, _ = check_regression(failures, state.baseline)
+        return passed
+    if test_exit != 0:
+        return state.baseline_test_exit != 0
+    return True
+
+
 def phase_4a_build_recovery(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -5076,19 +5174,10 @@ def phase_4a_build_recovery(
                 config.test_command, config.build_dir, timeout=config.command_timeout
             )
 
-            failures = parse_test_failures(test_stdout, test_stderr)
-            if failures:
-                passed, _ = check_regression(failures, state.baseline)
-            elif test_exit != 0:
-                # A non-zero exit with nothing the parser recognizes (link
-                # error, missing tool) is a failure, not a pass: 4a would
-                # otherwise report a broken tree as repaired and spend a
-                # cycle. Excuse it only when the baseline failed the same
-                # opaque way.
-                passed = state.baseline_test_exit != 0
-            else:
-                passed = True
-            if test_exit != TIMEOUT_EXIT_CODE and passed:
+            passed = _test_exit_counts_as_pass(
+                test_exit, test_stdout, test_stderr, state
+            )
+            if passed:
                 log.info("Phase 4a: build+test passed on attempt %d", attempt)
                 # A passing attempt supersedes the ones before it: leaving
                 # their errors in <previous_failures> would tell 4b to start
@@ -5228,9 +5317,7 @@ def phase_4a_build_recovery(
             config.test_command, config.build_dir, timeout=config.command_timeout
         )
 
-        failures = parse_test_failures(test_stdout, test_stderr)
-        no_regression, _ = check_regression(failures, state.baseline)
-        if test_exit != TIMEOUT_EXIT_CODE and no_regression:
+        if _test_exit_counts_as_pass(test_exit, test_stdout, test_stderr, state):
             log.info("Phase 4a: build+test passed after final attempt")
             _discard_or_escalate(config, baseline, state, "Phase 4a final attempt")
             return
@@ -6025,10 +6112,13 @@ def _apply_cherry_pick(
         )
         status = git_status_porcelain(config.repo_path)
         uu_files = _conflicted_files(status)
-        combined_output = (
-            getattr(result, "stdout", "") + getattr(result, "stderr", "")
-        ).lower()
-        if not result.success and not uu_files and "now empty" in combined_output:
+        if (
+            not result.success
+            and not uu_files
+            and _pick_left_nothing_to_apply(config.repo_path, commit)
+        ):
+            # State-based, not English prose: git's "now empty" advice is
+            # translated on RHEL/Fedora.
             empty_pick_seen = True
 
         log.info(
@@ -6528,6 +6618,9 @@ def _try_turbo_resolution(
         repair_failed: bool = False,
         exc: BaseException | None = None,
     ) -> bool:
+        state.turbo_port_commit_sha = ""
+        if defer_verify:
+            state.turbo_series_fallback += 1
         if repair_failed:
             # Phase 4a appends failure evidence for its own attempts.  Drop
             # only that evidence; never wipe entries a caller or earlier phase
@@ -6538,7 +6631,7 @@ def _try_turbo_resolution(
                 if entry in verify_failures_before
                 or not str(entry.get("phase", "")).startswith("Phase 4a attempt ")
             ]
-        if tracker:
+        if tracker and not defer_verify:
             tracker.record_gate(
                 "turbo_resolution",
                 "fallback_repair" if repair_failed else "fallback",
@@ -6558,23 +6651,33 @@ def _try_turbo_resolution(
             use_locator=True,
             use_mechanical=False,
             stop_on_failure=True,
+            require_all_text=True,
         )
     except PipelineStop:
         raise
     except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
-        if tracker:
-            tracker.record_gate(
-                "turbo_seconds",
-                f"{time.monotonic() - turbo_start:.1f}",
-            )
+        elapsed = time.monotonic() - turbo_start
+        if defer_verify:
+            state.turbo_series_attempts += 1
+            state.turbo_series_seconds += elapsed
+        if tracker and not defer_verify:
+            tracker.record_gate("turbo_seconds", f"{elapsed:.1f}")
         log.warning("%s: turbo resolution failed: %s", label, exc)
         return fallback("turbo resolution raised", exc=exc)
 
-    if tracker:
-        tracker.record_gate(
-            "turbo_seconds",
-            f"{time.monotonic() - turbo_start:.1f}",
-        )
+    elapsed = time.monotonic() - turbo_start
+    model_calls = sum(
+        1
+        for item in turbo_run.files
+        for provenance in item.provenance
+        if not provenance.endswith(":locator")
+    )
+    if defer_verify:
+        state.turbo_series_attempts += 1
+        state.turbo_series_seconds += elapsed
+        state.turbo_series_model_calls += model_calls
+    if tracker and not defer_verify:
+        tracker.record_gate("turbo_seconds", f"{elapsed:.1f}")
         tracker.record_gate(
             "turbo_conflicts",
             str(sum(item.conflicts for item in turbo_run.files)),
@@ -6586,12 +6689,6 @@ def _try_turbo_resolution(
         tracker.record_gate(
             "resolution_mode",
             "turbo" if turbo_run.ok else "turbo_fallback",
-        )
-        model_calls = sum(
-            1
-            for item in turbo_run.files
-            for provenance in item.provenance
-            if not provenance.endswith(":locator")
         )
         tracker.record_gate("turbo_model_calls", str(model_calls))
 
@@ -6631,14 +6728,16 @@ def _try_turbo_resolution(
     conflict_summary_parts.append("Turbo hunk resolution")
     if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
         return fallback("could not commit the turbo port before build/test repair")
-    if tracker:
+    state.turbo_port_commit_sha = git_rev_parse(config.repo_path, "HEAD")
+    if tracker and not defer_verify:
         tracker.record_gate("turbo_port_commit", "created")
-    state.dossier.add(
-        "Turbo port commit",
-        "Committed before build/test repair, so a Phase 4a recovery commit is "
-        "a separate fixup rather than the port itself.",
-        "Phase 2+3a",
-    )
+    if not defer_verify:
+        state.dossier.add(
+            "Turbo port commit",
+            "Committed before build/test repair, so a Phase 4a recovery commit "
+            "is a separate fixup rather than the port itself.",
+            "Phase 2+3a",
+        )
 
     try:
         fix_diff = _compute_fix_diff(config, commit)
@@ -6722,6 +6821,8 @@ def _try_turbo_resolution(
         context,
     )
     if defer_verify:
+        state.turbo_series_resolved += 1
+        state.turbo_series_port_commits += 1
         if tracker:
             tracker.record_gate("turbo_phase4_reuse", "deferred")
     else:
@@ -6771,6 +6872,7 @@ def cherry_pick_and_resolve(
     )
 
     if uu_files and config.turbo:
+        turbo_untracked_before = set(_untracked_paths(config.repo_path))
         if _try_turbo_resolution(
             config,
             claude_config,
@@ -6788,14 +6890,9 @@ def cherry_pick_and_resolve(
             "established resolver",
             label,
         )
-        state.dossier.add(
-            "Turbo fallback",
-            "Turbo resolution or its verification failed; resetting to the "
-            "frozen base and using the established resolver.",
-            "Phase 2+3a",
-        )
         git_cherry_pick_abort(config.repo_path)
         git_reset_hard(config.repo_path, base_head)
+        _clean_new_untracked_paths(config.repo_path, turbo_untracked_before)
         _clean_untracked_fix_paths(config.repo_path, commit)
         outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
             config, state, commit, label, skip_set, drop_empty=drop_empty
@@ -7418,7 +7515,11 @@ def _finalize_resolution(
 
     changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
     packaging_only = _packaging_only(changed_files)
-    repair_paths = _repair_touched_paths(repo, base_head) if config.turbo else set()
+    repair_paths = (
+        _repair_touched_paths(repo, base_head)
+        if config.turbo and state.turbo_port_commit_sha
+        else set()
+    )
     if repair_paths and state.dossier:
         state.dossier.add(
             "Post-passes protected build/test repair",
@@ -7584,7 +7685,22 @@ def _finalize_resolution(
 
     if git_diff_name_only(repo):
         subprocess.run(["git", "add", "-u"], cwd=repo, capture_output=True)
-        git_amend(repo)
+        if repair_paths:
+            # HEAD is the Phase 4a fixup.  Amending it would fold formatting
+            # rewrites of port-only files into the repair commit; keep them in
+            # a separate, clearly labelled fixup instead.
+            head_before_post_passes = git_rev_parse(repo, "HEAD")
+            git_commit(
+                repo,
+                f"fixup: post-resolution rewrites for {config.issue_id}",
+                trailers=_COAUTHOR_TRAILERS,
+            )
+            if git_rev_parse(repo, "HEAD") == head_before_post_passes:
+                raise PipelineEscalation(
+                    "post-resolution rewrites could not be committed"
+                )
+        else:
+            git_amend(repo)
         changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
         packaging_only = _packaging_only(changed_files)
 
@@ -9999,6 +10115,10 @@ def _run_pipeline_phases(
                 "\n".join(state.allowed_modules) or "(empty)",
                 "Turbo mode",
             )
+        if not turbo_series:
+            # Phase 0 is skipped in single-commit turbo; keep the one cheap
+            # git-log scan whose output feeds evidence and fallback prompts.
+            _scan_followup_fixes(config, state, tracker)
     if not config.turbo or turbo_series:
         with tracker.phase("Phase 0 — Triage"):
             triage_gates = phase_0_triage(config, claude_config, state)
@@ -10006,37 +10126,7 @@ def _run_pipeline_phases(
             tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
             tracker.record_gate("ancestry", triage_gates["ancestry"])
 
-            if config.evidence_checks:
-                try:
-                    # With source == target (fix commit passed separately, e.g.
-                    # unrelated-history setups) the scan would walk the target's
-                    # entire history for upstream follow-ups — wrong corpus.
-                    followup_ref = config.fix_upstream_ref or config.source_fix_commit
-                    if git_rev_parse(
-                        config.repo_path, config.source_branch
-                    ) != git_rev_parse(config.repo_path, config.target_branch):
-                        state.followup_fixes = scan_followup_fixes(
-                            config.repo_path, followup_ref, config.source_branch
-                        )
-                    if state.followup_fixes:
-                        state.followup_fixes_commit = git_rev_parse(
-                            config.repo_path, config.source_fix_commit
-                        )
-                except Exception as e:
-                    log.warning("Follow-up fix scan failed: %s", e)
-                if state.followup_fixes:
-                    log.info(
-                        "Upstream has %d follow-up fixes to the ported commit",
-                        len(state.followup_fixes),
-                    )
-                    state.dossier.add(
-                        "Upstream follow-up fixes to the ported commit",
-                        "\n".join(state.followup_fixes),
-                        "Phase 0 — git log --grep 'Fixes:'",
-                    )
-                    tracker.record_gate(
-                        "followup_fixes", str(len(state.followup_fixes))
-                    )
+            _scan_followup_fixes(config, state, tracker)
 
         with tracker.phase("Phase 0.5 — Semantic triage"):
             assessment: dict = {}
@@ -10316,6 +10406,8 @@ def _run_pipeline_phases(
                 tracker.record_gate("turbo", "on")
             if turbo_series:
                 tracker.record_gate("turbo_series", "on")
+            if state.followup_fixes:
+                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
             files_to_skip = state.triage_assessment.get("files_to_skip", [])
             fix_commits = config.source_fix_commits or [config.source_fix_commit]
             cp_results: list[str] = []
@@ -10455,6 +10547,29 @@ def _run_pipeline_phases(
                         )
                     )
                     _restore_protected_refs(config, state)
+            if turbo_series:
+                tracker.record_gate(
+                    "turbo_series_attempts", str(state.turbo_series_attempts)
+                )
+                tracker.record_gate(
+                    "turbo_series_resolved", str(state.turbo_series_resolved)
+                )
+                tracker.record_gate(
+                    "turbo_series_fallback", str(state.turbo_series_fallback)
+                )
+                tracker.record_gate(
+                    "turbo_series_model_calls",
+                    str(state.turbo_series_model_calls),
+                )
+                tracker.record_gate(
+                    "turbo_series_seconds", f"{state.turbo_series_seconds:.1f}"
+                )
+                tracker.record_gate(
+                    "turbo_series_port_commits",
+                    str(state.turbo_series_port_commits),
+                )
+                tracker.record_gate("resolution_mode", "turbo_series")
+
             cp_result = (
                 "clean"
                 if all(result == "clean" for result in cp_results)

@@ -66,6 +66,7 @@ def _patch_turbo_success(mocker):
 
 def _patch_turbo_repo(mocker):
     mocker.patch("auto_bug_fix.turbo.runner.unmerged_paths", return_value=[])
+    mocker.patch("auto_bug_fix.run_bug_fix.git_rev_parse", return_value="headsha")
     return mocker.patch(
         "auto_bug_fix.run_bug_fix._commit_port_resolution", return_value=True
     )
@@ -125,6 +126,7 @@ def test_turbo_falls_back_when_repair_fails(tmp_path, bug_cfg, claude_cfg, mocke
 
     assert not accepted
     assert state.verify_failures == [{"phase": "earlier", "build_output": "keep me"}]
+    assert state.turbo_port_commit_sha == ""
     assert _gates(tracker)["turbo_repair"] == "failed"
     assert _gates(tracker)["turbo_resolution"] == "fallback_repair"
     assert _gates(tracker)["resolution_mode"] == "turbo_fallback"
@@ -166,6 +168,7 @@ def test_turbo_commits_port_before_repair_then_finalizes(
 
     assert accepted
     assert order == ["commit", "repair", "finalize"]
+    assert state.turbo_port_commit_sha == "headsha"
     assert _gates(tracker)["turbo_port_commit"] == "created"
     assert _gates(tracker)["turbo_repair"] == "passed"
     assert _gates(tracker)["resolution_mode"] == "turbo"
@@ -196,6 +199,11 @@ def test_turbo_series_defers_phase4a(tmp_path, bug_cfg, claude_cfg, mocker):
     finalize.assert_called_once()
     assert _gates(tracker)["turbo_repair"] == "deferred"
     assert _gates(tracker)["turbo_phase4_reuse"] == "deferred"
+    assert state.turbo_series_attempts == 1
+    assert state.turbo_series_resolved == 1
+    assert state.turbo_series_fallback == 0
+    assert state.turbo_series_port_commits == 1
+    assert state.turbo_series_seconds > 0
 
 
 def test_turbo_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):
@@ -282,6 +290,7 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
             f"auto_bug_fix.run_bug_fix.{name}",
             side_effect=AssertionError(f"{name} must not run"),
         )
+    scan = mocker.patch("auto_bug_fix.run_bug_fix._scan_followup_fixes")
     mocker.patch("auto_bug_fix.run_bug_fix._protected_refs", return_value={})
     mocker.patch("auto_bug_fix.run_bug_fix._restore_protected_refs")
     mocker.patch("auto_bug_fix.run_bug_fix._prepare_series_clusters", return_value=[])
@@ -315,6 +324,7 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
     assert run_tracker.outcome == "success"
     assert _gates(run_tracker)["turbo"] == "on"
     assert state.allowed_modules == ["lib/url.c"]
+    scan.assert_called_once()
     assert any(item.label == "Turbo mode" for item in state.dossier.items)
     assert any(item.label == "Operator allowlist" for item in state.dossier.items)
 
@@ -330,6 +340,7 @@ def test_cherry_pick_passes_defer_turbo_verify(tmp_path, bug_cfg, claude_cfg, mo
         return_value=("conflicts", ["f.c"], []),
     )
     mocker.patch("auto_bug_fix.run_bug_fix.git_rev_parse", return_value="basesha")
+    mocker.patch("auto_bug_fix.run_bug_fix._untracked_paths", return_value=[])
     mocker.patch(
         "auto_bug_fix.run_bug_fix._resolve_conflicts_mechanically",
         return_value=["f.c"],
@@ -469,7 +480,15 @@ def test_turbo_fallback_aborts_resets_and_repicks_with_real_git(
     )
     state = PipelineState()
     tracker = _tracker(tmp_path)
-    mocker.patch("auto_bug_fix.run_bug_fix._try_turbo_resolution", return_value=False)
+    (repo / "keep-me.txt").write_text("unrelated\n", encoding="utf-8")
+
+    def fail_turbo(*_args, **_kwargs):
+        (repo / "agent-leftover.txt").write_text("scratch\n", encoding="utf-8")
+        return False
+
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._try_turbo_resolution", side_effect=fail_turbo
+    )
     mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="context")
     mocker.patch("auto_bug_fix.run_bug_fix._phase_config", return_value=claude_cfg)
     mocker.patch(
@@ -503,10 +522,15 @@ def test_turbo_fallback_aborts_resets_and_repicks_with_real_git(
     assert result == "resolved"
     assert calls == 2
     assert (repo / "f.c").read_text(encoding="utf-8") == "value = merged;\n"
+    assert not (repo / "agent-leftover.txt").exists()
+    assert (repo / "keep-me.txt").read_text(encoding="utf-8") == "unrelated\n"
     assert _gates(tracker)["resolution_mode"] == "mechanical"
 
 
-def test_empty_pick_stops_instead_of_escalating_to_force_resolve(tmp_path, bug_cfg):
+@pytest.mark.parametrize("turbo", [False, True])
+def test_empty_pick_stops_instead_of_escalating_to_force_resolve(
+    turbo, tmp_path, bug_cfg
+):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -527,7 +551,7 @@ def test_empty_pick_stops_instead_of_escalating_to_force_resolve(tmp_path, bug_c
 
     config = replace(
         bug_cfg,
-        turbo=True,
+        turbo=turbo,
         repo_path=str(repo),
         build_dir=str(repo),
         source_branch="fix",

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 _MARKER_START = "<"
@@ -28,6 +29,17 @@ _MARKER_END = ">"
 _MIN_MARKER_SIZE = 7
 _PATCH_HEADER_RE = re.compile(r"^(?P<header>@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)")
 _PATCH_LIKE_PREFIXES = ("diff --git ", "--- ", "+++ ")
+_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7,}|\|{7,}|>{7,})(?:[ \t]|$)", re.MULTILINE)
+
+
+def contains_conflict_markers(text: str) -> bool:
+    """True when *text* contains a real, line-anchored conflict marker.
+
+    Substring checks reject files that merely mention marker text in a string,
+    comment, or documentation example.
+    """
+
+    return bool(_CONFLICT_MARKER_RE.search(text))
 
 
 class ConflictParseError(ValueError):
@@ -321,13 +333,13 @@ def normalize_resolution(conflict: Conflict, resolved: str) -> str:
     return normalized
 
 
-def _line_delta(before: str, after: str) -> tuple[set[str], set[str]]:
-    """Lines added and removed between two texts."""
+def _line_delta(before: str, after: str) -> tuple[Counter[str], Counter[str]]:
+    """Line counts added and removed between two texts."""
 
     before_lines = before.splitlines()
     after_lines = after.splitlines()
-    added: set[str] = set()
-    removed: set[str] = set()
+    added: Counter[str] = Counter()
+    removed: Counter[str] = Counter()
     matcher = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag in ("replace", "delete"):
@@ -352,16 +364,11 @@ def _code_shape(text: str, path: str) -> str:
     return "\n".join(" ".join(line.split()) for line in without.splitlines())
 
 
-def _is_comment_line(line: str) -> bool:
-    stripped = line.strip()
-    return stripped.startswith(("//", "/*", "*", "#"))
-
-
 def _target_only_changes(
     conflict: Conflict,
-    fix_added: set[str],
-    fix_removed: set[str],
-) -> tuple[set[str], set[str]]:
+    fix_added: Counter[str],
+    fix_removed: Counter[str],
+) -> tuple[Counter[str], Counter[str]]:
     """Target changes that do not overlap the fix's own edited lines.
 
     A target edit on the same line the fix changes is a semantic conflict the
@@ -372,8 +379,8 @@ def _target_only_changes(
 
     base = conflict.base.splitlines()
     ours = conflict.ours.splitlines()
-    added: set[str] = set()
-    removed: set[str] = set()
+    added: Counter[str] = Counter()
+    removed: Counter[str] = Counter()
     matcher = difflib.SequenceMatcher(None, base, ours, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
@@ -385,9 +392,9 @@ def _target_only_changes(
                 if base_line in fix_removed or ours_line in fix_added:
                     continue
                 if ours_line.strip():
-                    added.add(ours_line)
+                    added[ours_line] += 1
                 if base_line.strip():
-                    removed.add(base_line)
+                    removed[base_line] += 1
             continue
         if any(
             line in fix_removed or line in fix_added
@@ -396,10 +403,10 @@ def _target_only_changes(
             continue
         for line in ours_segment:
             if line.strip():
-                added.add(line)
+                added[line] += 1
         for line in base_segment:
             if line.strip():
-                removed.add(line)
+                removed[line] += 1
     return added, removed
 
 
@@ -426,9 +433,8 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
         return ResolutionCheck(False, "resolution does not end with tail context")
     if resolved == conflict.code:
         return ResolutionCheck(False, "resolution did not change the conflicted code")
-    for marker in ("<<<<<<<", "|||||||", ">>>>>>>"):
-        if marker in resolved:
-            return ResolutionCheck(False, "resolution still contains conflict markers")
+    if contains_conflict_markers(resolved):
+        return ResolutionCheck(False, "resolution still contains conflict markers")
 
     body = resolved
     if conflict.head_context:
@@ -445,13 +451,20 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
     target_added, target_removed = _target_only_changes(
         conflict, fix_added, fix_removed
     )
-    resolved_keys = {line.strip() for line in resolved.splitlines() if line.strip()}
-    target_added_keys = {line.strip() for line in target_added if line.strip()}
+    # Count only the conflict body.  Head/tail context is preserved separately
+    # and must not satisfy a target-preservation or fix-applied check: a line
+    # the target added in the body can also appear in the surrounding context.
+    body_counts = Counter(line.strip() for line in body.splitlines() if line.strip())
+    target_added_counts = Counter(
+        line.strip() for line in target_added.elements() if line.strip()
+    )
+    target_removed_counts = Counter(
+        line.strip() for line in target_removed.elements() if line.strip()
+    )
+    target_added_keys = set(target_added_counts)
 
     dropped_target = sorted(
-        line.strip()
-        for line in target_added
-        if line.strip() and line.strip() not in resolved_keys
+        line for line, count in target_added_counts.items() if body_counts[line] < count
     )
     if dropped_target:
         return ResolutionCheck(
@@ -459,9 +472,7 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
             f"resolution drops target change: {dropped_target[0]!r}",
         )
     reintroduced = sorted(
-        line.strip()
-        for line in target_removed
-        if line.strip() and line.strip() in resolved_keys
+        line for line, count in target_removed_counts.items() if body_counts[line] > 0
     )
     if reintroduced:
         return ResolutionCheck(
@@ -475,26 +486,34 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
             "resolution only adds comments to the target side; fix not applied",
         )
 
-    fix_added_keys = {line.strip() for line in fix_added if line.strip()}
-    resolved_added, _resolved_removed = _line_delta(conflict.base, body)
+    # Comment-stripped body for the fix-applied check.  This keeps C
+    # preprocessor lines and pointer assignments (``#include``, ``*p = ...``)
+    # as code; the old line-prefix heuristic misclassified both as comments.
+    body_code = _without_comments(body, conflict.path)
+    resolved_added, _resolved_removed = _line_delta(conflict.base, body_code)
+    resolved_added_counts = Counter(
+        line.strip() for line in resolved_added.elements() if line.strip()
+    )
     novel_added = {
-        line.strip()
-        for line in resolved_added
-        if line.strip()
-        and line.strip() not in target_added_keys
-        and not _is_comment_line(line)
+        line for line in resolved_added_counts if line not in target_added_keys
     }
-    if fix_added_keys and not (fix_added_keys & resolved_keys) and not novel_added:
+    fix_added_counts = Counter(
+        line.strip() for line in fix_added.elements() if line.strip()
+    )
+    fix_added_keys = set(fix_added_counts)
+    body_keys = set(body_counts)
+    if fix_added_keys and not (fix_added_keys & body_keys) and not novel_added:
         return ResolutionCheck(
             False,
             "fix not applied: resolution only reproduces the target side",
         )
+    fix_removed_counts = Counter(
+        line.strip() for line in fix_removed.elements() if line.strip()
+    )
     kept_removed = sorted(
-        line.strip()
-        for line in fix_removed
-        if line.strip()
-        and line.strip() in resolved_keys
-        and line.strip() not in target_added_keys
+        line
+        for line, _count in fix_removed_counts.items()
+        if body_counts[line] > 0 and line not in target_added_keys
     )
     if kept_removed:
         return ResolutionCheck(

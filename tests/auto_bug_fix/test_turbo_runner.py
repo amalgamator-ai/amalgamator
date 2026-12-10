@@ -297,6 +297,82 @@ def test_locator_does_not_dedent_a_target_lock_block(tmp_path):
     assert "with self.lock:" in (repo / "f.py").read_text(encoding="utf-8")
 
 
+def test_manual_resolution_is_not_overwritten(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    # Git's default merge style: no ||||||| base section, so turbo must rebuild
+    # diff3 markers before parsing.
+    _git(repo, "config", "merge.conflictStyle", "merge")
+    base = (
+        "int fa(void)\n"
+        "{\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "int middle1 = 0;\n"
+        "int middle2 = 0;\n"
+        "int middle3 = 0;\n"
+        "\n"
+        "int fb(void)\n"
+        "{\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    (repo / "f.c").write_text(base, encoding="utf-8")
+    _git(repo, "add", "f.c")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "f.c").write_text(base.replace("return 0;", "return 1;"), encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "f.c").write_text(base.replace("return 0;", "return 2;"), encoding="utf-8")
+    _git(repo, "commit", "-am", "ours")
+    _git(repo, "cherry-pick", fix, check=False)
+
+    path = repo / "f.c"
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    first = next(i for i, line in enumerate(lines) if line.startswith("<<<<<<<"))
+    last = next(
+        i for i, line in enumerate(lines[first:], first) if line.startswith(">>>>>>>")
+    )
+    lines[first : last + 1] = [
+        "int fa(void)\n",
+        "{\n",
+        "    return 42;\n",
+        "}\n",
+    ]
+    manual = "".join(lines)
+    path.write_text(manual, encoding="utf-8")
+
+    calls = 0
+
+    def complete(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        return GOOD_RESPONSE
+
+    run = resolve_repository(
+        str(repo),
+        complete,
+        model="fake",
+        write=True,
+        use_locator=False,
+        use_mechanical=False,
+    )
+
+    assert calls == 0
+    assert not run.ok
+    assert run.files[0].status == "failed"
+    assert "manual conflict edits" in run.files[0].error
+    current = path.read_text(encoding="utf-8")
+    assert "return 42;" in current
+    assert "<<<<<<<" in current
+
+
 def test_git_add_failure_is_reported(tmp_path, mocker):
     repo = _init_repo(tmp_path)
     real_run_git = runner._run_git
@@ -402,6 +478,54 @@ def test_non_textual_conflict_is_skipped_and_text_conflict_still_resolved(
     assert calls == 1
     assert not run.ok
     assert (repo / "keep.txt").read_text(encoding="utf-8") == "value = merged\n"
+
+
+def test_require_all_text_falls_back_before_model_calls(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "merge.conflictStyle", "diff3")
+    (repo / "keep.txt").write_text("value = base\n", encoding="utf-8")
+    (repo / "deleted.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "keep.txt").write_text("value = theirs\n", encoding="utf-8")
+    (repo / "deleted.txt").write_text("fix\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "keep.txt").write_text("value = ours\n", encoding="utf-8")
+    (repo / "deleted.txt").unlink()
+    _git(repo, "commit", "-am", "ours")
+    _git(repo, "cherry-pick", fix, check=False)
+
+    calls = 0
+
+    def complete(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "<|patched_code|>\nvalue = merged\n<|/patched_code|>\n"
+
+    run = resolve_repository(
+        str(repo),
+        complete,
+        model="fake",
+        context_lines=0,
+        write=True,
+        use_locator=False,
+        use_mechanical=False,
+        stop_on_failure=True,
+        require_all_text=True,
+    )
+
+    assert calls == 0
+    assert not run.ok
+    assert any(item.path == "deleted.txt" for item in run.files)
+    assert "value = ours" in (repo / "keep.txt").read_text(encoding="utf-8")
+    assert "<<<<<<<" in (repo / "keep.txt").read_text(encoding="utf-8")
 
 
 def test_stop_on_failure_does_not_call_the_model_for_remaining_files(tmp_path):

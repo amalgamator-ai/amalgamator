@@ -125,9 +125,10 @@ Phase 0.5 triage, cluster planning, the skip/drop policy, and test port are
 kept; commits are applied one at a time (batching is disabled for turbo); the
 per-commit turbo resolution commits each `Port` but does **not** run build/test
 or Phase 4a after every intermediate commit. Build/test and Phase 4a run once
-after the series (or per cluster), and a failed turbo commit falls back to the
-established resolver for that commit. This preserves the series boundaries
-without turning every intermediate state into a build/test/repair cycle.
+after the series; cluster plan `verify` predicates are separate. A failed turbo
+commit falls back to the established resolver for that commit. This preserves
+the series boundaries without turning every intermediate state into a
+build/test/repair cycle.
 
 ### Deterministic safety nets (Phase 3a)
 

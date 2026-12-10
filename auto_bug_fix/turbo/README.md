@@ -32,8 +32,9 @@ With **`fix.commits`**, turbo is the per-commit resolver inside the existing
 series loop. Phase 0.5 triage, cluster planning, the skip/drop policy, and test
 port are kept; commits are applied one at a time (batching is disabled); each
 conflicted commit is resolved and committed, but build/test and Phase 4a are
-deferred until the series (or cluster) is complete. A failed turbo commit falls
-back to the established resolver for that commit only. Either mode continues
+deferred until the series is complete; cluster plan `verify` predicates remain
+separate. A failed turbo commit falls back to the established resolver for that
+commit only. Either mode continues
 through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5 steps.
 
 ## Requirements
