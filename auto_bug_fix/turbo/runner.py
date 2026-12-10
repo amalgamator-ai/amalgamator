@@ -272,7 +272,15 @@ def _resolve_file(
     except ConflictParseError as exc:
         return FileOutcome(path, "failed", error=str(exc))
     if not conflicts:
-        return FileOutcome(path, "failed", error="no conflict markers found")
+        # Modify/delete, mode, and binary conflicts are unmerged but have no
+        # text markers to resolve.  They are not a turbo failure by themselves:
+        # skip them and keep trying the textual files, then let the pipeline
+        # fall back for the non-textual remainder.
+        return FileOutcome(
+            path,
+            "skipped",
+            error="no conflict markers found (non-textual conflict)",
+        )
 
     resolutions: list[HunkResolution] = []
     for conflict in conflicts:
@@ -389,7 +397,7 @@ def resolve_repository(
             write=write,
         )
         run.files.append(outcome)
-        if stop_on_failure and outcome.status not in {"resolved", "mechanical"}:
+        if stop_on_failure and outcome.status == "failed":
             break
     return run
 

@@ -354,6 +354,56 @@ def test_merge_commit_fix_uses_the_first_parent(tmp_path):
     assert run.clean
 
 
+def test_non_textual_conflict_is_skipped_and_text_conflict_still_resolved(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "merge.conflictStyle", "diff3")
+    (repo / "keep.txt").write_text("value = base\n", encoding="utf-8")
+    (repo / "deleted.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "keep.txt").write_text("value = theirs\n", encoding="utf-8")
+    (repo / "deleted.txt").write_text("fix\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "keep.txt").write_text("value = ours\n", encoding="utf-8")
+    (repo / "deleted.txt").unlink()
+    _git(repo, "commit", "-am", "ours")
+    _git(repo, "cherry-pick", fix, check=False)
+
+    calls = 0
+
+    def complete(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "<|patched_code|>\nvalue = merged\n<|/patched_code|>\n"
+
+    run = resolve_repository(
+        str(repo),
+        complete,
+        model="fake",
+        context_lines=0,
+        write=True,
+        use_locator=False,
+        use_mechanical=False,
+        stop_on_failure=True,
+    )
+
+    statuses = {item.path: item.status for item in run.files}
+    assert statuses["deleted.txt"] == "skipped"
+    assert statuses["keep.txt"] == "resolved"
+    assert calls == 1
+    assert not run.ok
+    assert (repo / "keep.txt").read_text(encoding="utf-8") == "value = merged\n"
+
+
 def test_stop_on_failure_does_not_call_the_model_for_remaining_files(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

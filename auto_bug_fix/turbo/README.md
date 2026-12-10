@@ -113,7 +113,10 @@ Useful options:
   follow the file, a wrapping code fence is removed, and a trailing blank line
   after the preserved tail context is dropped.
 - `git add` failures are reported, not silently treated as resolved.
-- Binary or unreadable files are reported and skipped.
+- Binary or unreadable files are reported and skipped. Modify/delete, mode, and
+  other non-textual unmerged paths have no conflict markers; they are reported
+  as skipped so the resolver can still attempt the textual files, and the
+  integrated path falls back for the non-textual remainder.
 - The resolver does not commit a resolution. Review `git diff --cached` before
   continuing; a clean `--fix` cherry-pick is still a Git commit.
 
