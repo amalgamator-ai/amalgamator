@@ -752,6 +752,12 @@ class PipelineState:
     # Set when the single-session resolver completed the resolution, internal
     # review, and regeneration; Phase 3b is then skipped.
     fused_resolution_ran: bool = False
+    # Super-fast Phase 4a verified this exact tree.  If finalization did not
+    # amend it, Phase 4 can reuse the result instead of paying for the same
+    # build and tests twice.
+    super_fast_verified_head: str = ""
+    super_fast_verified_clean: bool = False
+    super_fast_phase4_reuse: bool = False
 
 
 def phase_0_triage(
@@ -1963,6 +1969,41 @@ def _discard_fused_session(repo: str, base_head: str) -> bool:
         )
         return False
     return True
+
+
+def _clean_untracked_fix_paths(repo: str, commit: str) -> list[str]:
+    """Remove only untracked paths that would block re-applying *commit*.
+
+    A failed resolver or a build/test repair can leave untracked files behind
+    after ``git reset --hard``.  A blanket ``git clean -fd`` would also delete
+    the caller's unrelated untracked work, so this is scoped to paths the fix
+    itself writes.
+    """
+
+    status = git_status_porcelain_all(repo)
+    if not status.success:
+        return []
+    untracked: set[str] = set()
+    for line in status.stdout.splitlines():
+        if not line.startswith("?? "):
+            continue
+        path, _rename_source = _porcelain_line_paths(line)
+        if path:
+            untracked.add(path)
+    if not untracked:
+        return []
+
+    fix_paths = set(_git_lines(repo, "diff", "--name-only", f"{commit}^1", commit))
+    blockers = sorted(untracked & fix_paths)
+    if not blockers:
+        return []
+    log.warning(
+        "Removing %d untracked path(s) that would block the re-pick: %s",
+        len(blockers),
+        ", ".join(blockers[:10]),
+    )
+    _run_git(repo, ["clean", "-fd", "--", *blockers])
+    return blockers
 
 
 def _protected_refs(repo: str, refs: tuple[str, ...]) -> dict[str, str]:
@@ -3526,6 +3567,17 @@ def _run_build_and_test(
                 )
             _record_lint_advisory(state, lint_cmd, lint_output)
 
+    _record_allowlist_advisories(config, state)
+    return True, build_stdout, build_stderr, test_stdout, test_stderr, ""
+
+
+def _record_allowlist_advisories(config: BugFixConfig, state: PipelineState) -> None:
+    """Log the advisory allowlist and test-file-veto checks.
+
+    Split out of ``_run_build_and_test`` so the super-fast Phase 4 reuse path
+    keeps the same evidence without rerunning the build and tests.
+    """
+
     repo = config.repo_path
     ok, extra_files = enforce_allowlist(
         repo, state.allowed_modules, config.disallowed_modules
@@ -3535,7 +3587,6 @@ def _run_build_and_test(
     test_ok, vetoed = enforce_test_file_veto(repo, state.seed)
     if not test_ok:
         log.info("Test files modified outside seed (advisory): %s", vetoed)
-    return True, build_stdout, build_stderr, test_stdout, test_stderr, ""
 
 
 def _record_verify_failure(
@@ -6353,23 +6404,79 @@ def _prune_batch_skipped(
             os.remove(target)
 
 
-def _super_fast_complete(claude_config: ClaudeConfig) -> Callable[[str], str]:
-    """One direct completion call for a small conflict replacement."""
+def _super_fast_complete(
+    claude_config: ClaudeConfig, tracker=None
+) -> Callable[[str], str]:
+    """One direct completion call for a small conflict replacement.
+
+    The per-hunk calls are part of the cherry-pick phase, so their token usage
+    belongs in the tracker.  Without this, super-fast cost never appears in the
+    run summary.  A bounded timeout stops one stuck request from inheriting
+    LiteLLM's multi-hour default.
+    """
 
     from common import llm_client
 
     profile = claude_config.profile
 
     def complete(prompt: str) -> str:
+        start = time.monotonic()
         result = llm_client.completion(
             model=claude_config.model,
             messages=[{"role": "user", "content": prompt}],
             profile=profile,
             max_tokens=8192,
+            timeout=600,
         )
+        if tracker is not None:
+            tracker.record_query(
+                "super_fast_hunk",
+                start,
+                time.monotonic(),
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                model=result.model or claude_config.model,
+                profile=profile,
+            )
         return result.text
 
     return complete
+
+
+def _commit_port_resolution(
+    config: BugFixConfig,
+    label: str,
+    conflict_summary_parts: list[str],
+    base_head: str,
+) -> bool:
+    """Commit the resolved port before any verification runs.
+
+    The fast resolver stages files but does not commit.  If Phase 4a then runs
+    while the cherry-pick is still open, its recovery commit becomes the port
+    itself and is titled ``fixup``.  Concluding the cherry-pick with the normal
+    ``Port`` commit first keeps the repair commit separate and keeps the
+    candidate patch reviewable.
+    """
+
+    repo = config.repo_path
+    if git_rev_parse(repo, "HEAD") != base_head:
+        return True
+    summary = (
+        "; ".join(conflict_summary_parts) if conflict_summary_parts else "resolved"
+    )
+    git_commit(
+        repo,
+        f"Port {label}\n\n[ Conflict summary: {summary} ]",
+        trailers=_COAUTHOR_TRAILERS,
+    )
+    if git_rev_parse(repo, "HEAD") == base_head:
+        log.warning(
+            "%s: fast resolution commit did not move HEAD "
+            "(empty resolution or a rejecting commit hook)",
+            label,
+        )
+        return False
+    return True
 
 
 def _try_super_fast_resolution(
@@ -6385,131 +6492,225 @@ def _try_super_fast_resolution(
     """Resolve remaining conflicts with the fast path, then verify and finalize.
 
     Returns ``True`` only after the fast resolution passed the normal build and
-    test check and the existing post-resolution review completed.  Any failure
-    returns ``False`` so the caller can reset and use the established resolver.
+    test check and the existing post-resolution review completed.  A failure in
+    resolution or build/test repair returns ``False`` so the caller can reset
+    and use the established resolver.  Finalization is deliberately outside
+    that fallback: a ``PipelineStop`` or a post-acceptance escalation is the
+    pipeline's decision, not a reason to discard and re-resolve the candidate.
     """
 
-    from auto_bug_fix.super_fast.runner import resolve_repository
+    from auto_bug_fix.super_fast.runner import resolve_repository, unmerged_paths
 
+    verify_failures_before = list(state.verify_failures)
+
+    def fallback(
+        reason: str,
+        *,
+        repair_failed: bool = False,
+        exc: BaseException | None = None,
+    ) -> bool:
+        if repair_failed:
+            # Phase 4a appends failure evidence for its own attempts.  Drop
+            # only that evidence; never wipe entries a caller or earlier phase
+            # put there.
+            state.verify_failures = [
+                entry
+                for entry in state.verify_failures
+                if entry in verify_failures_before
+                or not str(entry.get("phase", "")).startswith("Phase 4a attempt ")
+            ]
+        if tracker:
+            tracker.record_gate(
+                "super_fast_resolution",
+                "fallback_repair" if repair_failed else "fallback",
+            )
+            tracker.record_gate("resolution_mode", "super_fast_fallback")
+        detail = f"{type(exc).__name__}: {exc}" if exc is not None else reason
+        state.dossier.add("Super-fast fallback", detail, "Phase 2+3a")
+        return False
+
+    fast_start = time.monotonic()
     try:
-        fast_start = time.monotonic()
         fast_run = resolve_repository(
             config.repo_path,
-            _super_fast_complete(claude_config),
+            _super_fast_complete(claude_config, tracker),
             model=claude_config.model,
             write=True,
             use_locator=True,
             use_mechanical=False,
+            stop_on_failure=True,
         )
+    except PipelineStop:
+        raise
+    except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
         if tracker:
             tracker.record_gate(
                 "super_fast_seconds",
                 f"{time.monotonic() - fast_start:.1f}",
             )
-            tracker.record_gate(
-                "super_fast_conflicts",
-                str(sum(item.conflicts for item in fast_run.files)),
-            )
-            tracker.record_gate(
-                "super_fast_resolution",
-                "resolved" if fast_run.ok else "fallback",
-            )
-            tracker.record_gate(
-                "resolution_mode",
-                "super_fast" if fast_run.ok else "super_fast_fallback",
-            )
-        if not fast_run.ok:
-            detail = "; ".join(
-                f"{item.path}: {item.error or item.status}" for item in fast_run.files
-            )
-            state.dossier.add(
-                "Super-fast resolution",
-                f"fallback: {detail or 'incomplete'}",
-                "Phase 2+3a",
-            )
-            return False
+        log.warning("%s: super-fast resolution failed: %s", label, exc)
+        return fallback("fast resolution raised", exc=exc)
 
+    if tracker:
+        tracker.record_gate(
+            "super_fast_seconds",
+            f"{time.monotonic() - fast_start:.1f}",
+        )
+        tracker.record_gate(
+            "super_fast_conflicts",
+            str(sum(item.conflicts for item in fast_run.files)),
+        )
+        tracker.record_gate(
+            "super_fast_resolution",
+            "resolved" if fast_run.ok else "fallback",
+        )
+        tracker.record_gate(
+            "resolution_mode",
+            "super_fast" if fast_run.ok else "super_fast_fallback",
+        )
+        model_calls = sum(
+            1
+            for item in fast_run.files
+            for provenance in item.provenance
+            if not provenance.endswith(":locator")
+        )
+        tracker.record_gate("super_fast_model_calls", str(model_calls))
+
+    if not fast_run.ok:
+        detail = "; ".join(
+            f"{item.path}: {item.error or item.status}" for item in fast_run.files
+        )
         state.dossier.add(
             "Super-fast resolution",
-            "\n".join(
-                f"{item.path}: {item.status}"
-                + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
-                for item in fast_run.files
-            ),
+            f"fallback: {detail or 'incomplete'}",
             "Phase 2+3a",
         )
+        diagnostics = [
+            diagnostic for item in fast_run.files for diagnostic in item.diagnostics
+        ]
+        if diagnostics:
+            state.dossier.add(
+                "Super-fast diagnostics",
+                "\n\n".join(diagnostics),
+                "Phase 2+3a",
+            )
+        return fallback(f"fast resolution incomplete: {detail or 'incomplete'}")
 
+    state.dossier.add(
+        "Super-fast resolution",
+        "\n".join(
+            f"{item.path}: {item.status}"
+            + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
+            for item in fast_run.files
+        ),
+        "Phase 2+3a",
+    )
+
+    if unmerged_paths(config.repo_path):
+        return fallback("fast resolution left unmerged paths")
+
+    conflict_summary_parts.append("Super-fast hunk resolution")
+    if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
+        return fallback("could not commit the fast port before build/test repair")
+    if tracker:
+        tracker.record_gate("super_fast_port_commit", "created")
+    state.dossier.add(
+        "Super-fast port commit",
+        "Committed before build/test repair, so a Phase 4a recovery commit is "
+        "a separate fixup rather than the port itself.",
+        "Phase 2+3a",
+    )
+
+    try:
         fix_diff = _compute_fix_diff(config, commit)
-        if _has_build_or_test_commands(config):
-            # A failing build must improve the fast candidate, not discard it.
-            # Phase 4a runs the project's build/test commands and lets the
-            # recovery agent adapt the code in place; the frozen-base reset is
-            # reached only if this bounded loop also fails.
-            repair_start = time.monotonic()
-            try:
-                phase_4a_build_recovery(config, claude_config, state, tracker, fix_diff)
-                if tracker:
-                    tracker.record_gate(
-                        "super_fast_repair_seconds",
-                        f"{time.monotonic() - repair_start:.1f}",
-                    )
-                    tracker.record_gate("super_fast_repair", "passed")
-            except PipelineEscalation as exc:
-                state.verify_failures.clear()
-                if tracker:
-                    tracker.record_gate(
-                        "super_fast_repair_seconds",
-                        f"{time.monotonic() - repair_start:.1f}",
-                    )
-                    tracker.record_gate("super_fast_repair", "failed")
-                    tracker.record_gate("super_fast_resolution", "fallback_repair")
-                    tracker.record_gate("resolution_mode", "super_fast_fallback")
-                state.dossier.add(
-                    "Super-fast repair failed",
-                    str(exc),
-                    "Phase 2+3a",
-                )
-                return False
-        elif tracker:
-            tracker.record_gate("super_fast_repair", "skipped")
+    except PipelineStop:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return fallback("could not compute the fix diff", exc=exc)
 
-        context = create_context_str(claude_config, config)
-        _chunk_effort, _chunk_profile = _resolution_effort_override(
-            claude_config, config
+    if _has_build_or_test_commands(config):
+        # A failing build must improve the fast candidate, not discard it.
+        # Phase 4a runs the project's build/test commands and lets the
+        # recovery agent adapt the code in place; the frozen-base reset is
+        # reached only if this bounded loop also fails.
+        repair_start = time.monotonic()
+        try:
+            phase_4a_build_recovery(config, claude_config, state, tracker, fix_diff)
+        except PipelineStop:
+            raise
+        except PipelineEscalation as exc:
+            if tracker:
+                tracker.record_gate(
+                    "super_fast_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("super_fast_repair", "failed")
+            return fallback(
+                f"build/test repair failed: {exc}",
+                repair_failed=True,
+                exc=exc,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if tracker:
+                tracker.record_gate(
+                    "super_fast_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("super_fast_repair", "failed")
+            return fallback(
+                f"build/test repair raised: {exc}",
+                repair_failed=True,
+                exc=exc,
+            )
+        else:
+            if tracker:
+                tracker.record_gate(
+                    "super_fast_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("super_fast_repair", "passed")
+            state.super_fast_verified_head = git_rev_parse(config.repo_path, "HEAD")
+            state.super_fast_verified_clean = not git_status_porcelain(config.repo_path)
+    elif tracker:
+        tracker.record_gate("super_fast_repair", "skipped")
+
+    context = create_context_str(claude_config, config)
+    _chunk_effort, _chunk_profile = _resolution_effort_override(claude_config, config)
+    claude_config_resolve = _phase_config(
+        claude_config,
+        config,
+        effort=_chunk_effort,
+        profile=_chunk_profile,
+        wall_minutes=config.resolution_wall_minutes,
+        max_iterations=config.resolution_max_iterations,
+        wrapup_at=config.resolution_wrapup_at,
+        idle_turns=config.resolution_idle_turns,
+        wall_optimizations=False,
+    )
+    _finalize_resolution(
+        config,
+        claude_config_resolve,
+        state,
+        tracker,
+        commit,
+        label,
+        conflict_summary_parts,
+        base_head,
+        fix_diff,
+        context,
+    )
+    state.super_fast_phase4_reuse = (
+        state.super_fast_verified_clean
+        and bool(state.super_fast_verified_head)
+        and git_rev_parse(config.repo_path, "HEAD") == state.super_fast_verified_head
+        and not git_status_porcelain(config.repo_path)
+    )
+    if tracker:
+        tracker.record_gate(
+            "super_fast_phase4_reuse",
+            "yes" if state.super_fast_phase4_reuse else "no",
         )
-        claude_config_resolve = _phase_config(
-            claude_config,
-            config,
-            effort=_chunk_effort,
-            profile=_chunk_profile,
-            wall_minutes=config.resolution_wall_minutes,
-            max_iterations=config.resolution_max_iterations,
-            wrapup_at=config.resolution_wrapup_at,
-            idle_turns=config.resolution_idle_turns,
-            wall_optimizations=False,
-        )
-        conflict_summary_parts.append("Super-fast hunk resolution")
-        _finalize_resolution(
-            config,
-            claude_config_resolve,
-            state,
-            tracker,
-            commit,
-            label,
-            conflict_summary_parts,
-            base_head,
-            fix_diff,
-            context,
-        )
-        return True
-    except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
-        log.warning("%s: super-fast resolution failed: %s", label, exc)
-        state.dossier.add(
-            "Super-fast resolution failed",
-            f"{type(exc).__name__}: {exc}",
-            "Phase 2+3a",
-        )
-        return False
+    return True
 
 
 def cherry_pick_and_resolve(
@@ -6565,10 +6766,16 @@ def cherry_pick_and_resolve(
         )
         git_cherry_pick_abort(config.repo_path)
         git_reset_hard(config.repo_path, base_head)
+        _clean_untracked_fix_paths(config.repo_path, commit)
         outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
             config, state, commit, label, skip_set, drop_empty=drop_empty
         )
         if outcome != "conflicts":
+            if tracker:
+                tracker.record_gate(
+                    "resolution_mode",
+                    "mechanical" if outcome == "resolved" else "clean",
+                )
             return outcome
         uu_files = _resolve_conflicts_mechanically(
             config, state, tracker, commit, label, uu_files, conflict_summary_parts
@@ -6603,6 +6810,11 @@ def cherry_pick_and_resolve(
             config, state, commit, label, skip_set, drop_empty=drop_empty
         )
         if outcome != "conflicts":
+            if tracker:
+                tracker.record_gate(
+                    "resolution_mode",
+                    "mechanical" if outcome == "resolved" else "clean",
+                )
             return outcome
         uu_files = _resolve_conflicts_mechanically(
             config, state, tracker, commit, label, uu_files, conflict_summary_parts
@@ -6631,6 +6843,8 @@ def cherry_pick_and_resolve(
     )
 
     if not uu_files:
+        if tracker:
+            tracker.record_gate("resolution_mode", "mechanical")
         return _finalize_resolution(
             config,
             claude_config_resolve,
@@ -6643,6 +6857,12 @@ def cherry_pick_and_resolve(
             fix_diff,
             context,
         )
+
+    if tracker:
+        # The established per-chunk resolver is now responsible for the
+        # candidate.  Do not leave the fallback mode crediting super-fast for
+        # a tree it did not produce.
+        tracker.record_gate("resolution_mode", "per_chunk")
 
     followup_note = ""
     if state.followup_fixes and _is_followup_target(config.repo_path, commit, state):
@@ -7086,6 +7306,24 @@ def _is_followup_target(repo_path: str, commit: str, state: PipelineState) -> bo
         return False
 
 
+def _repair_touched_paths(repo: str, base_head: str) -> set[str]:
+    """Paths changed by commits after the first port commit.
+
+    The super-fast path commits the port first, then lets Phase 4a add repair
+    fixups.  The deterministic formatting passes must not rewrite those files:
+    a snap-back to source bytes can undo the exact target-API adaptation the
+    repair just made.
+    """
+
+    commits = _git_lines(repo, "rev-list", "--reverse", f"{base_head}..HEAD")
+    if len(commits) < 2:
+        return set()
+    paths: set[str] = set()
+    for sha in commits[1:]:
+        paths.update(_git_lines(repo, "diff", "--name-only", f"{sha}^", sha))
+    return paths
+
+
 def _finalize_resolution(
     config: BugFixConfig,
     claude_config_resolve: ClaudeConfig,
@@ -7110,23 +7348,15 @@ def _finalize_resolution(
     repo = config.repo_path
 
     # The resolution agent is instructed to commit; conclude the cherry-pick
-    # ourselves if it didn't.
-    if git_rev_parse(repo, "HEAD") == base_head:
-        summary = (
-            "; ".join(conflict_summary_parts) if conflict_summary_parts else "resolved"
+    # ourselves if it didn't.  The super-fast path has already done this before
+    # its build/test repair, so this is normally a no-op there.
+    if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
+        # Empty resolution or a rejecting commit hook — never amend or
+        # post-process base_head itself.
+        log.warning(
+            "%s: resolution commit did not move HEAD — skipping post-passes", label
         )
-        git_commit(
-            repo,
-            f"Port {label}\n\n[ Conflict summary: {summary} ]",
-            trailers=_COAUTHOR_TRAILERS,
-        )
-        if git_rev_parse(repo, "HEAD") == base_head:
-            # Empty resolution or a rejecting commit hook — never amend or
-            # post-process base_head itself.
-            log.warning(
-                "%s: resolution commit did not move HEAD — skipping post-passes", label
-            )
-            return "resolved"
+        return "resolved"
 
     # The resolution agent commits for itself, so the staging guard never ran
     # over what it committed. Take build output back out before anything
@@ -7158,6 +7388,16 @@ def _finalize_resolution(
 
     changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
     packaging_only = _packaging_only(changed_files)
+    repair_paths = (
+        _repair_touched_paths(repo, base_head) if config.super_fast else set()
+    )
+    if repair_paths and state.dossier:
+        state.dossier.add(
+            "Post-passes protected build/test repair",
+            "Skipped deterministic rewrites for files changed by Phase 4a: "
+            + ", ".join(sorted(repair_paths)),
+            "Phase 3a post-pass",
+        )
     if packaging_only:
         log.info(
             "Evidence checks: source is delivered via packaging carriers; "
@@ -7208,6 +7448,8 @@ def _finalize_resolution(
             }
             advisory_subs = {o: n for o, n in mined.items() if o not in guarded}
             for f in changed_files:
+                if f in repair_paths:
+                    continue
                 abs_path = os.path.join(repo, f)
                 if not guarded or not os.path.isfile(abs_path):
                     continue
@@ -7244,6 +7486,9 @@ def _finalize_resolution(
             restorations = find_pure_rename_restorations(
                 repo, base_head, commit, port_diff
             )
+            restorations = {
+                f: items for f, items in restorations.items() if f not in repair_paths
+            }
             for f, items in restorations.items():
                 abs_path = os.path.join(repo, f)
                 if not os.path.isfile(abs_path):
@@ -7286,7 +7531,12 @@ def _finalize_resolution(
 
     if config.snapback and not packaging_only:
         try:
-            snap_counts = snap_back_files(repo, changed_files, base_head, commit)
+            snap_counts = snap_back_files(
+                repo,
+                [f for f in changed_files if f not in repair_paths],
+                base_head,
+                commit,
+            )
             if snap_counts:
                 log.info(
                     "Snap-back: restored source bytes in %d files (%d lines)",
@@ -7835,6 +8085,21 @@ def _has_build_or_test_commands(config: BugFixConfig) -> bool:
     """True when build/test can independently verify a resolved tree."""
     return bool(
         (config.build_command or "").strip() or (config.test_command or "").strip()
+    )
+
+
+def _phase_4_can_reuse(config: BugFixConfig, state: PipelineState) -> bool:
+    """True when Phase 4a verified this exact tree and no lint remains.
+
+    The fast path's Phase 4a runs build and tests; reusing that result avoids
+    paying for the same commands twice.  Lint is not part of Phase 4a, so a
+    configured lint command forces a fresh Phase 4.
+    """
+
+    return bool(
+        state.super_fast_phase4_reuse
+        and not config.lint_command
+        and not state.triage_assessment.get("lint_commands")
     )
 
 
@@ -9677,53 +9942,52 @@ def _run_pipeline_phases(
     fused_pre_red_ok = False
     if config.super_fast:
         log.info(
-            "super-fast: skipping Phase 0 through Phase 1.5; starting at cherry-pick"
+            "super-fast: deterministic Phase 0 kept; skipping Phase 0.5 through "
+            "Phase 1.5 and starting at the cherry-pick"
         )
-        tracker.record_gate("super_fast", "on")
         state.dossier.add(
             "Super-fast mode",
-            "Phase 0 through Phase 1.5 skipped; starting at cherry-pick.",
+            "Deterministic Phase 0 kept (already-applied and allowlist safety); "
+            "Phase 0.5 through Phase 1.5 skipped; starting at the cherry-pick.",
             "Phase 0",
         )
-    if not config.super_fast:
-        with tracker.phase("Phase 0 — Triage"):
-            triage_gates = phase_0_triage(config, claude_config, state)
-            state.dossier.add("Triage result", str(triage_gates), "Phase 0")
-            tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
-            tracker.record_gate("ancestry", triage_gates["ancestry"])
+    with tracker.phase("Phase 0 — Triage"):
+        triage_gates = phase_0_triage(config, claude_config, state)
+        state.dossier.add("Triage result", str(triage_gates), "Phase 0")
+        tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
+        tracker.record_gate("ancestry", triage_gates["ancestry"])
 
-            if config.evidence_checks:
-                try:
-                    # With source == target (fix commit passed separately, e.g.
-                    # unrelated-history setups) the scan would walk the target's
-                    # entire history for upstream follow-ups — wrong corpus.
-                    followup_ref = config.fix_upstream_ref or config.source_fix_commit
-                    if git_rev_parse(
-                        config.repo_path, config.source_branch
-                    ) != git_rev_parse(config.repo_path, config.target_branch):
-                        state.followup_fixes = scan_followup_fixes(
-                            config.repo_path, followup_ref, config.source_branch
-                        )
-                    if state.followup_fixes:
-                        state.followup_fixes_commit = git_rev_parse(
-                            config.repo_path, config.source_fix_commit
-                        )
-                except Exception as e:
-                    log.warning("Follow-up fix scan failed: %s", e)
+        if config.evidence_checks:
+            try:
+                # With source == target (fix commit passed separately, e.g.
+                # unrelated-history setups) the scan would walk the target's
+                # entire history for upstream follow-ups — wrong corpus.
+                followup_ref = config.fix_upstream_ref or config.source_fix_commit
+                if git_rev_parse(
+                    config.repo_path, config.source_branch
+                ) != git_rev_parse(config.repo_path, config.target_branch):
+                    state.followup_fixes = scan_followup_fixes(
+                        config.repo_path, followup_ref, config.source_branch
+                    )
                 if state.followup_fixes:
-                    log.info(
-                        "Upstream has %d follow-up fixes to the ported commit",
-                        len(state.followup_fixes),
+                    state.followup_fixes_commit = git_rev_parse(
+                        config.repo_path, config.source_fix_commit
                     )
-                    state.dossier.add(
-                        "Upstream follow-up fixes to the ported commit",
-                        "\n".join(state.followup_fixes),
-                        "Phase 0 — git log --grep 'Fixes:'",
-                    )
-                    tracker.record_gate(
-                        "followup_fixes", str(len(state.followup_fixes))
-                    )
+            except Exception as e:
+                log.warning("Follow-up fix scan failed: %s", e)
+            if state.followup_fixes:
+                log.info(
+                    "Upstream has %d follow-up fixes to the ported commit",
+                    len(state.followup_fixes),
+                )
+                state.dossier.add(
+                    "Upstream follow-up fixes to the ported commit",
+                    "\n".join(state.followup_fixes),
+                    "Phase 0 — git log --grep 'Fixes:'",
+                )
+                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
 
+    if not config.super_fast:
         with tracker.phase("Phase 0.5 — Semantic triage"):
             assessment: dict = {}
             fused_pre_red_ok = False
@@ -9992,6 +10256,8 @@ def _run_pipeline_phases(
             _pre_cherry_pick_cleanup(config, state)
 
         with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
+            if config.super_fast:
+                tracker.record_gate("super_fast", "on")
             files_to_skip = state.triage_assessment.get("files_to_skip", [])
             fix_commits = config.source_fix_commits or [config.source_fix_commit]
             cp_results: list[str] = []
@@ -10209,8 +10475,19 @@ def _run_pipeline_phases(
 
     try:
         with tracker.phase("Phase 4 — Verify"):
-            phase_4_verify(config, state)
-            _record_verify_gate(config, state, tracker)
+            if _phase_4_can_reuse(config, state):
+                _record_allowlist_advisories(config, state)
+                _record_verify_gate(config, state, tracker)
+                state.dossier.add(
+                    "Verification reused",
+                    "Phase 4a build and tests passed on this exact tree; "
+                    "finalization did not change it, so Phase 4 did not rerun "
+                    "the same commands.",
+                    "Phase 4",
+                )
+            else:
+                phase_4_verify(config, state)
+                _record_verify_gate(config, state, tracker)
     except PipelineEscalation:
         try:
             with tracker.phase("Phase 4a — Build error recovery"):

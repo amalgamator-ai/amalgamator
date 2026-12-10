@@ -1,13 +1,18 @@
 # Copyright (c) 2026 Red Hat, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Locate and apply a unified patch when context has drifted or moved.
+"""Locate and apply a unified patch when its context has moved.
 
-The full resolver starts from Git's conflict state, but a patch's context
-can be displaced by unrelated changes on the target branch.  This module
-finds the best matching window for each hunk, rejects ambiguous matches, and
-splices the incoming side in place.  It is deliberately conservative: a
-low-confidence or ambiguous hunk is reported instead of being guessed.
+The fast resolver starts from Git's conflict state, but a patch's context can
+be displaced by unrelated changes on the target branch.  This module finds the
+one exact, byte-for-byte location of each hunk and splices only the lines the
+patch changes.  Target lines the fix does not touch are copied from the target
+text, never from the incoming side.
+
+The rung is deliberately conservative: a hunk whose context is not an exact
+match is reported instead of guessed.  A fuzzy match could silently overwrite a
+target-branch hardening (for example ``strnlen`` -> ``strlen``) merely because
+the surrounding lines are similar, so no fuzzy matching is used.
 """
 
 from __future__ import annotations
@@ -151,72 +156,80 @@ def _validate_hunk(hunk: PatchHunk) -> None:
         )
 
 
-def _normalized(line: str) -> str:
-    return " ".join(line.split())
+def _exact_window(target_lines: list[str], hunk: PatchHunk) -> tuple[int, bool, str]:
+    """Find the one exact occurrence of the hunk's base window.
 
+    Returns ``(start, ambiguous, reason)``.  A hunk with no base context has
+    no anchor and is rejected rather than inserted at a guessed position.
+    """
 
-def _best_window(
-    target_lines: list[str], hunk: PatchHunk, ambiguity_margin: float
-) -> tuple[int, float, bool]:
     if hunk.base_len == 0:
-        position = min(max(hunk.base_start - 1, 0), len(target_lines))
-        return position, 1.0, False
+        return 0, False, "hunk has no base context to anchor relocation"
     if hunk.base_len > len(target_lines):
-        return 0, 0.0, False
+        return 0, False, "hunk base context is longer than the target text"
 
-    base_keys = [_normalized(line) for line in hunk.base_lines]
-    best_score = -1.0
-    second_score = -1.0
-    best_start = 0
-    for start in range(0, len(target_lines) - hunk.base_len + 1):
-        window = [
-            _normalized(line) for line in target_lines[start : start + hunk.base_len]
-        ]
-        score = difflib.SequenceMatcher(None, base_keys, window).ratio()
-        if score > best_score:
-            second_score = best_score
-            best_score = score
-            best_start = start
-        elif score > second_score:
-            second_score = score
-    ambiguous = second_score >= 0 and (best_score - second_score) < ambiguity_margin
-    return best_start, best_score, ambiguous
+    base = hunk.base_lines
+    starts = [
+        start
+        for start in range(len(target_lines) - hunk.base_len + 1)
+        if target_lines[start : start + hunk.base_len] == base
+    ]
+    if not starts:
+        return 0, False, "no exact context match"
+    if len(starts) > 1:
+        return 0, True, "ambiguous exact context"
+    return starts[0], False, ""
 
 
-def locate_and_apply(
-    target_text: str,
-    patch: str,
-    *,
-    min_similarity: float = 0.6,
-    ambiguity_margin: float = 0.02,
-) -> LocateResult:
+def _apply_hunk(target_lines: list[str], hunk: PatchHunk, start: int) -> list[str]:
+    """Splice the hunk's changed lines, preserving target bytes on equal lines.
+
+    The caller has already proved that the base window matches the target
+    exactly, so every ``equal`` opcode can be copied from the target text.
+    Only the patch's replace/insert/delete opcodes take bytes from the incoming
+    side.
+    """
+
+    base = hunk.base_lines
+    remote = hunk.remote_lines
+    matcher = difflib.SequenceMatcher(None, base, remote, autojunk=False)
+    result: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            result.extend(target_lines[start + i1 : start + i2])
+        elif tag in ("replace", "insert"):
+            result.extend(remote[j1:j2])
+        # "delete": the incoming side removes these base lines.
+    return result
+
+
+def locate_and_apply(target_text: str, patch: str) -> LocateResult:
     """Find each hunk in *target_text* and apply it bottom-up.
 
-    Returns ``applied=False`` when a hunk is below *min_similarity*, two
-    candidate locations are too close to distinguish, or two hunks would
-    overlap.  No partial result is returned.
+    Returns ``applied=False`` when a hunk has no exact context match, two
+    candidate locations are identical, or two hunks would overlap.  No partial
+    result is returned.
     """
 
     target_lines = target_text.splitlines(keepends=True)
     matches: list[LocatedHunk] = []
     for hunk in parse_patch(patch):
-        start, score, ambiguous = _best_window(target_lines, hunk, ambiguity_margin)
+        start, ambiguous, reason = _exact_window(target_lines, hunk)
         if ambiguous:
             return LocateResult(
                 False,
                 target_text,
                 tuple(matches),
-                f"ambiguous context for hunk {hunk.header}",
+                f"ambiguous exact context for hunk {hunk.header}",
             )
-        if score < min_similarity:
+        if reason:
             return LocateResult(
                 False,
                 target_text,
                 tuple(matches),
-                f"context similarity {score:.2f} below {min_similarity:.2f} "
-                f"for hunk {hunk.header}",
+                f"{reason} for hunk {hunk.header}",
             )
-        matches.append(LocatedHunk(hunk, start, score, False))
+        matches.append(LocatedHunk(hunk, start, 1.0, False))
 
     ordered = sorted(matches, key=lambda match: match.start)
     for previous, current in zip(ordered, ordered[1:], strict=False):
@@ -231,7 +244,6 @@ def locate_and_apply(
 
     updated = list(target_lines)
     for match in sorted(matches, key=lambda item: item.start, reverse=True):
-        updated[match.start : match.start + match.hunk.base_len] = (
-            match.hunk.remote_lines
-        )
+        replacement = _apply_hunk(updated, match.hunk, match.start)
+        updated[match.start : match.start + match.hunk.base_len] = replacement
     return LocateResult(True, "".join(updated), tuple(matches))

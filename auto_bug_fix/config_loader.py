@@ -468,6 +468,17 @@ def parse_bug_fix_config(
             str(commit).strip() for commit in fix.get("commits") or []
         ]
 
+    # Series mode applies each upstream commit separately and deliberately
+    # waits for the last one before build/test.  The fast path is a single-pick
+    # accelerator with per-commit repair, so the combination has no defined
+    # semantics.  Reject it instead of silently running the wrong lifecycle.
+    super_fast = bool(advanced.get("super_fast", False))
+    if super_fast and source_fix_commits:
+        raise ConfigError(
+            "advanced.super_fast is only supported for a single fix commit; "
+            "disable it for fix.commits series mode"
+        )
+
     # External resolver context: optional Markdown file with prior
     # resolver output + deterministic check findings. Missing file is a
     # load-time error (unlike a runtime degradation, a typo'd path would
@@ -525,7 +536,7 @@ def parse_bug_fix_config(
         blind_review=bool(advanced.get("blind_review", True)),
         profile=profile_name,
         profile_version=profile_version,
-        super_fast=bool(advanced.get("super_fast", False)),
+        super_fast=super_fast,
         fused_resolution=bool(advanced.get("fused_resolution", False)),
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),

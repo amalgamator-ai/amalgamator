@@ -122,9 +122,63 @@ def test_apply_resolutions_replaces_markers_and_context():
 
 def test_check_resolution_accepts_preserved_context():
     conflict = parse_conflicts("f.c", SINGLE, context_lines=1)[0]
-    resolved = "    before = 1\n    theirs = 2\n    after = 3\n"
+    resolved = "    before = 1\n    merged = 2\n    after = 3\n"
 
     assert check_resolution(conflict, resolved).ok
+
+
+def test_check_resolution_rejects_incoming_side_verbatim():
+    conflict = parse_conflicts("f.c", SINGLE, context_lines=1)[0]
+    resolved = "    before = 1\n    theirs = 2\n    after = 3\n"
+
+    result = check_resolution(conflict, resolved)
+
+    assert not result.ok
+    assert "incoming side verbatim" in result.reason
+
+
+def test_check_resolution_rejects_target_side_plus_comment():
+    conflict = parse_conflicts("f.c", SINGLE, context_lines=1)[0]
+    resolved = "    before = 1\n    ours = 2 /* fixed */\n    after = 3\n"
+
+    result = check_resolution(conflict, resolved)
+
+    assert not result.ok
+    assert "comments" in result.reason or "fix not applied" in result.reason
+
+
+def test_check_resolution_rejects_dropped_target_change_outside_fix_edit():
+    text = (
+        "int f(void) {\n"
+        "    size_t n;\n"
+        "    if (!src)\n"
+        "<<<<<<< HEAD\n"
+        "        return -1;\n"
+        "    n = strnlen(src, NAME_MAX);\n"
+        "||||||| base\n"
+        "        return -1;\n"
+        "    n = strlen(src);\n"
+        "=======\n"
+        "        return -EINVAL;\n"
+        "    n = strlen(src);\n"
+        ">>>>>>> fix\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    conflict = parse_conflicts("f.c", text, context_lines=2)[0]
+    # Applies the fix but silently restores the target's strnlen hardening.
+    resolved = (
+        conflict.head_context
+        + "        return -EINVAL;\n"
+        + "    n = strlen(src);\n"
+        + "    /* applied */\n"
+        + conflict.tail_context
+    )
+
+    result = check_resolution(conflict, resolved)
+
+    assert not result.ok
+    assert "drops target change" in result.reason
 
 
 def test_check_resolution_rejects_unchanged_ours():

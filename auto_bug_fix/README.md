@@ -70,10 +70,14 @@ python -m auto_bug_fix.run_super_fast \
   --repo /path/to/repo --fix <commit> --model <model> --write
 ```
 
-It parses `diff3` conflicts, tries whole-file mechanical application, relocates
-hunks whose context moved, and makes one small validated model call per
-remaining conflict. It writes a file only when every conflict in that file is
-valid, and it does not build, test, or commit. See
+It rebuilds conflicts in `diff3` style when Git used the default style, tries
+whole-file mechanical application, relocates hunks only when their context is
+an **exact byte-for-byte** match, and makes one small validated model call per
+remaining conflict. It splices only the fix's changed lines; target lines the
+fix does not touch are never taken from the incoming side. It writes a file only
+when every conflict in that file is valid. The resolver itself does not build,
+test, or commit a resolution; `--fix` mutates the repository (and may create a
+clean cherry-pick commit), so it requires `--write`. See
 [super_fast/README.md](super_fast/README.md).
 
 The same fast layer can be enabled inside the full pipeline:
@@ -83,33 +87,39 @@ advanced:
   super_fast: true
 ```
 
-In this mode the pipeline **skips Phase 0 through Phase 1.5** and starts at the
-cherry-pick. It runs the mechanical pass, the fast hunk resolver, and a build/
-test check. If any hunk or the verification fails, it resets to the frozen base
-and falls back to the established resolver. Either path continues through
-Phase 3a.1, Phase 3a.2, Phase 4, Phase 4.5, and Phase 5 unchanged:
+In this mode the pipeline keeps deterministic Phase 0 (already-applied and
+allowlist checks, no LLM), **skips Phase 0.5 through Phase 1.5**, and starts at
+the cherry-pick. It runs the mechanical pass, the fast hunk resolver, and a
+build/test check. The fast candidate is committed as the normal `Port` commit
+before Phase 4a, so a repair is a separate fixup instead of becoming the port
+itself. A failed build improves the fast candidate in place; the frozen-base
+reset is only the last resort after the bounded repair loop also fails. Either
+path continues through Phase 3a.1, Phase 3a.2, Phase 4, Phase 4.5, and Phase 5:
 
 ```text
-cherry-pick
+Phase 0 deterministic triage
+  → cherry-pick
   → mechanical apply
   → super-fast hunk resolution
+  → Port … commit
   → build/test
       ├── pass → Phase 3a.1 → Phase 3a.2
       └── fail → bounded Phase 4a repair on the fast candidate
                    ├── pass → Phase 3a.1 → Phase 3a.2
                    └── fail → reset to frozen base → existing resolver
                                → Phase 3a.1 → Phase 3a.2
-  → Phase 4 build/test
+  → Phase 4 build/test (reused when 4a verified the same tree)
   → Phase 4.5 equivalence
   → Phase 5 dossier
 ```
 
-A failed build improves the fast candidate in place; the frozen-base reset is
-only the last resort after the bounded repair loop also fails. The existing
-post-resolution check and blind review then evaluate a buildable candidate.
-
-Triage, prerequisite discovery, test port, baseline/RED and their prompts do not
-run in this mode.
+Phase 4a runs the project's build and tests. Phase 4 reuses that result when
+finalization did not change the tree; otherwise it runs again. This mode does
+not run the Phase 1 baseline, so a pre-existing failure can still look new to
+Phase 4a. Semantic triage, prerequisite discovery, test port, baseline/RED and
+their prompts do not run. Commit-series mode (`fix.commits`) rejects
+`advanced.super_fast` at config load because the fast path's per-commit repair
+lifecycle is not defined for a series.
 
 ### Deterministic safety nets (Phase 3a)
 

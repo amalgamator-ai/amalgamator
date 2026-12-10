@@ -14,6 +14,7 @@ from auto_bug_fix.super_fast.conflict import (
     ResolutionCheck,
     apply_resolutions,
     check_resolution,
+    normalize_resolution,
     parse_conflicts,
 )
 from auto_bug_fix.super_fast.locator import (
@@ -59,6 +60,7 @@ __all__ = [
     "check_resolution",
     "extract_resolution",
     "locate_and_apply",
+    "normalize_resolution",
     "parse_conflicts",
     "parse_patch",
     "resolve_after_pick",

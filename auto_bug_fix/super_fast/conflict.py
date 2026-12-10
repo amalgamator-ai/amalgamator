@@ -268,6 +268,141 @@ def _looks_like_patch(text: str) -> bool:
     return any(_PATCH_HEADER_RE.match(line) for line in text.splitlines())
 
 
+def _strip_code_fence(text: str) -> str:
+    """Remove one fence the model wrapped around the whole result."""
+
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text
+    first = lines[0].strip()
+    if not (first.startswith("```") or first.startswith("~~~")):
+        return text
+    fence = first[:3]
+    last = len(lines) - 1
+    while last > 0 and not lines[last].strip():
+        last -= 1
+    if last <= 0 or not lines[last].strip().startswith(fence):
+        return text
+    return "".join(lines[1:last] + lines[last + 1 :])
+
+
+def _normalize_line_endings(code: str, text: str) -> str:
+    normalized = text.replace("\r\n", "\n")
+    if "\r\n" in code:
+        normalized = normalized.replace("\n", "\r\n")
+    return normalized
+
+
+def _trim_trailing_blank_lines(tail_context: str, text: str) -> str:
+    if not tail_context:
+        return text
+    index = text.rfind(tail_context)
+    if index == -1:
+        return text
+    after = text[index + len(tail_context) :]
+    if not after.strip():
+        return text[: index + len(tail_context)]
+    return text
+
+
+def normalize_resolution(conflict: Conflict, resolved: str) -> str:
+    """Normalize formatting the model is allowed to drift on.
+
+    The result must still satisfy the context contract; this only removes a
+    wrapping code fence, matches the file's line endings, and drops trailing
+    blank lines after the preserved tail context.
+    """
+
+    normalized = _normalize_line_endings(conflict.code, resolved)
+    normalized = _strip_code_fence(normalized)
+    normalized = _trim_trailing_blank_lines(conflict.tail_context, normalized)
+    if normalized and not normalized.endswith(("\n", "\r")):
+        normalized += "\r\n" if "\r\n" in conflict.code else "\n"
+    return normalized
+
+
+def _line_delta(before: str, after: str) -> tuple[set[str], set[str]]:
+    """Lines added and removed between two texts."""
+
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    added: set[str] = set()
+    removed: set[str] = set()
+    matcher = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("replace", "delete"):
+            removed.update(before_lines[i1:i2])
+        if tag in ("replace", "insert"):
+            added.update(after_lines[j1:j2])
+    return added, removed
+
+
+def _without_comments(text: str, path: str) -> str:
+    """Best-effort comment removal for the fix-applied check."""
+
+    if path.endswith((".py", ".sh", ".rb", ".pl", ".yml", ".yaml", ".mk")):
+        return re.sub(r"#[^\n]*", "", text)
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.DOTALL)
+
+
+def _code_shape(text: str, path: str) -> str:
+    """Whitespace-insensitive code shape with comments removed."""
+
+    without = _without_comments(text, path)
+    return "\n".join(" ".join(line.split()) for line in without.splitlines())
+
+
+def _is_comment_line(line: str) -> bool:
+    stripped = line.strip()
+    return stripped.startswith(("//", "/*", "*", "#"))
+
+
+def _target_only_changes(
+    conflict: Conflict,
+    fix_added: set[str],
+    fix_removed: set[str],
+) -> tuple[set[str], set[str]]:
+    """Target changes that do not overlap the fix's own edited lines.
+
+    A target edit on the same line the fix changes is a semantic conflict the
+    model must decide.  An edit outside the fix's changed lines is hardening or
+    another target-only change; silently replacing it with the fix's context is
+    the failure this check exists to prevent.
+    """
+
+    base = conflict.base.splitlines()
+    ours = conflict.ours.splitlines()
+    added: set[str] = set()
+    removed: set[str] = set()
+    matcher = difflib.SequenceMatcher(None, base, ours, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        base_segment = base[i1:i2]
+        ours_segment = ours[j1:j2]
+        if tag == "replace" and len(base_segment) == len(ours_segment):
+            for base_line, ours_line in zip(base_segment, ours_segment, strict=True):
+                if base_line in fix_removed or ours_line in fix_added:
+                    continue
+                if ours_line.strip():
+                    added.add(ours_line)
+                if base_line.strip():
+                    removed.add(base_line)
+            continue
+        if any(
+            line in fix_removed or line in fix_added
+            for line in base_segment + ours_segment
+        ):
+            continue
+        for line in ours_segment:
+            if line.strip():
+                added.add(line)
+        for line in base_segment:
+            if line.strip():
+                removed.add(line)
+    return added, removed
+
+
 def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
     """Check that *resolved* honours the conflict's context contract.
 
@@ -294,6 +429,78 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
     for marker in ("<<<<<<<", "|||||||", ">>>>>>>"):
         if marker in resolved:
             return ResolutionCheck(False, "resolution still contains conflict markers")
+
+    body = resolved
+    if conflict.head_context:
+        body = body[len(conflict.head_context) :]
+    if conflict.tail_context and body.endswith(conflict.tail_context):
+        body = body[: -len(conflict.tail_context)]
+    if body == conflict.theirs:
+        return ResolutionCheck(
+            False,
+            "resolution is the incoming side verbatim; target changes may be lost",
+        )
+
+    fix_added, fix_removed = _line_delta(conflict.base, conflict.theirs)
+    target_added, target_removed = _target_only_changes(
+        conflict, fix_added, fix_removed
+    )
+    resolved_keys = {line.strip() for line in resolved.splitlines() if line.strip()}
+    target_added_keys = {line.strip() for line in target_added if line.strip()}
+
+    dropped_target = sorted(
+        line.strip()
+        for line in target_added
+        if line.strip() and line.strip() not in resolved_keys
+    )
+    if dropped_target:
+        return ResolutionCheck(
+            False,
+            f"resolution drops target change: {dropped_target[0]!r}",
+        )
+    reintroduced = sorted(
+        line.strip()
+        for line in target_removed
+        if line.strip() and line.strip() in resolved_keys
+    )
+    if reintroduced:
+        return ResolutionCheck(
+            False,
+            f"resolution reintroduces target-removed line: {reintroduced[0]!r}",
+        )
+
+    if _code_shape(body, conflict.path) == _code_shape(conflict.ours, conflict.path):
+        return ResolutionCheck(
+            False,
+            "resolution only adds comments to the target side; fix not applied",
+        )
+
+    fix_added_keys = {line.strip() for line in fix_added if line.strip()}
+    resolved_added, _resolved_removed = _line_delta(conflict.base, body)
+    novel_added = {
+        line.strip()
+        for line in resolved_added
+        if line.strip()
+        and line.strip() not in target_added_keys
+        and not _is_comment_line(line)
+    }
+    if fix_added_keys and not (fix_added_keys & resolved_keys) and not novel_added:
+        return ResolutionCheck(
+            False,
+            "fix not applied: resolution only reproduces the target side",
+        )
+    kept_removed = sorted(
+        line.strip()
+        for line in fix_removed
+        if line.strip()
+        and line.strip() in resolved_keys
+        and line.strip() not in target_added_keys
+    )
+    if kept_removed:
+        return ResolutionCheck(
+            False,
+            f"fix-removed line still present: {kept_removed[0]!r}",
+        )
     return ResolutionCheck(True)
 
 

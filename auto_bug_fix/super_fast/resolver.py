@@ -19,6 +19,7 @@ from auto_bug_fix.super_fast.conflict import (
     Conflict,
     ResolutionCheck,
     apply_resolutions,
+    normalize_resolution,
 )
 
 PATCH_START = "<|patch|>"
@@ -69,18 +70,17 @@ def _context_instruction(conflict: Conflict) -> str:
     tail = len(conflict.tail_context.splitlines())
     if head and tail:
         return (
-            f"\nRewrite the {head} line(s) before {CODE_START} and the "
-            f"{tail} line(s) after {CODE_END} exactly the same, including "
-            "empty lines."
+            f"\nKeep the first {head} line(s) of CODE and the last {tail} "
+            "line(s) of CODE exactly the same, including empty lines."
         )
     if head:
         return (
-            f"\nRewrite the {head} line(s) before {CODE_START} exactly the "
-            "same, including empty lines."
+            f"\nKeep the first {head} line(s) of CODE exactly the same, "
+            "including empty lines."
         )
     if tail:
         return (
-            f"\nRewrite the {tail} line(s) after {CODE_END} exactly the same, "
+            f"\nKeep the last {tail} line(s) of CODE exactly the same, "
             "including empty lines."
         )
     return ""
@@ -104,17 +104,27 @@ def build_prompt(conflict: Conflict) -> str:
 def extract_resolution(response: str) -> str:
     """Extract the patched code from a response.
 
-    Exactly one result block is required.  The block may be surrounded by
-    prose or a markdown fence; the text between the result markers is kept
-    exactly as returned, apart from one leading newline.
+    The block may be surrounded by prose; a sentence that merely repeats the
+    marker names is not a second result.  When several blocks are present, the
+    longest one wins, but a second block of comparable size is ambiguous and
+    rejected.  The text between the result markers is kept exactly as
+    returned, apart from one leading newline.
     """
 
     matches = list(_RESULT_RE.finditer(response))
-    if len(matches) != 1:
-        raise ResolutionParseError(
-            f"expected exactly one {RESULT_START} block, found {len(matches)}"
-        )
-    body = matches[0].group("body")
+    if not matches:
+        raise ResolutionParseError(f"expected one {RESULT_START} block, found 0")
+    bodies = [match.group("body") for match in matches]
+    if len(bodies) > 1:
+        ordered = sorted(bodies, key=len, reverse=True)
+        if len(ordered[1].strip()) * 2 > len(ordered[0].strip()):
+            raise ResolutionParseError(
+                f"expected one {RESULT_START} block, found {len(matches)} "
+                "comparable blocks"
+            )
+        body = ordered[0]
+    else:
+        body = bodies[0]
     if body.startswith("\r\n"):
         body = body[2:]
     elif body.startswith("\n"):
@@ -155,6 +165,7 @@ def resolve_conflict(
             check=ResolutionCheck(False, str(exc)),
             error=str(exc),
         )
+    resolved = normalize_resolution(conflict, resolved)
     check = conflict.check_resolution(resolved)
     return HunkResolution(
         conflict=conflict,

@@ -30,7 +30,7 @@ TEXT = """def f():
     after = 3
 """
 
-VALID = "    before = 1\n    theirs = 2\n    after = 3\n"
+VALID = "    before = 1\n    merged = 2\n    after = 3\n"
 
 
 def _conflict():
@@ -51,8 +51,8 @@ def test_build_prompt_contains_patch_code_and_result_contract():
     assert PATCH_START in prompt
     assert CODE_START in prompt
     assert RESULT_START in prompt
-    assert "Rewrite the 1 line(s) before" in prompt
-    assert "1 line(s) after" in prompt
+    assert "Keep the first 1 line(s) of CODE" in prompt
+    assert "the last 1 line(s) of CODE" in prompt
 
 
 def test_extract_resolution_keeps_context():
@@ -133,3 +133,66 @@ def test_apply_resolution_batch_replaces_conflict():
     updated = apply_resolution_batch(TEXT, [good])
 
     assert updated == "def f():\n" + VALID
+
+
+def test_resolve_conflict_accepts_one_trailing_blank_line():
+    conflict = _conflict()
+
+    result = resolve_conflict(conflict, lambda _prompt: _response(VALID + "\n"))
+
+    assert result.ok
+    assert result.resolved == VALID
+
+
+def test_resolve_conflict_unwraps_a_markdown_fence():
+    conflict = _conflict()
+
+    result = resolve_conflict(
+        conflict, lambda _prompt: _response("```c\n" + VALID + "```\n")
+    )
+
+    assert result.ok
+    assert result.resolved == VALID
+
+
+def test_resolve_conflict_ignores_prose_that_repeats_the_markers():
+    conflict = _conflict()
+    response = (
+        "I will return the code between <|patched_code|> and "
+        "<|/patched_code|>.\n" + _response(VALID)
+    )
+
+    result = resolve_conflict(conflict, lambda _prompt: response)
+
+    assert result.ok
+    assert result.resolved == VALID
+
+
+def test_resolve_conflict_matches_crlf_line_endings():
+    crlf_text = TEXT.replace("\n", "\r\n")
+    conflict = parse_conflicts("f.c", crlf_text, context_lines=1)[0]
+
+    result = resolve_conflict(conflict, lambda _prompt: _response(VALID))
+
+    assert result.ok
+    assert result.resolved == VALID.replace("\n", "\r\n")
+
+
+def test_resolve_conflict_rejects_incoming_side_verbatim():
+    conflict = _conflict()
+    incoming = "    before = 1\n    theirs = 2\n    after = 3\n"
+
+    result = resolve_conflict(conflict, lambda _prompt: _response(incoming))
+
+    assert not result.ok
+    assert "incoming side verbatim" in result.error
+
+
+def test_resolve_conflict_rejects_target_side_plus_comment():
+    conflict = _conflict()
+    target = "    before = 1\n    ours = 2 /* ok */\n    after = 3\n"
+
+    result = resolve_conflict(conflict, lambda _prompt: _response(target))
+
+    assert not result.ok
+    assert "comments" in result.error or "fix not applied" in result.error

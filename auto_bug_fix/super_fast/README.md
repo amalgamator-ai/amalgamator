@@ -4,31 +4,36 @@
 a clean, reviewable state quickly. It is deliberately narrower than the full
 backport pipeline:
 
-1. parse `diff3` conflicts into structured sides and hunks;
-2. try a deterministic whole-file re-apply when a fix commit is supplied;
-3. try to relocate and splice each incoming hunk when context has drifted;
-4. ask a model for one small, validated replacement per remaining conflict;
-5. write a file only when **every** conflict in that file is valid.
+1. normalize conflicts to `diff3` style when Git used the default style;
+2. parse the three sides into structured conflicts and hunks;
+3. try a deterministic whole-file re-apply when a fix commit is supplied;
+4. relocate a hunk only when its context is an exact byte-for-byte match, and
+   splice only the fix's changed lines;
+5. ask a model for one small, validated replacement per remaining conflict;
+6. write a file only when **every** conflict in that file is valid.
 
-It does not build, test, commit, push, or claim semantic equivalence. Those
-remain the caller's responsibility.
+The resolver itself does not build, test, commit, push, or claim semantic
+equivalence. Those remain the caller's responsibility. (`--fix` may create a
+clean cherry-pick commit or leave a conflicting pick in progress; that is the
+Git operation, not a resolution commit.)
 
 The package also backs the pipeline's `advanced.super_fast: true` mode. There,
-the pipeline skips Phase 0 through Phase 1.5, starts at the cherry-pick, runs
-the mechanical pass and this fast resolver, then runs build/test. A failed
-build enters the bounded Phase 4a repair loop on the fast candidate itself; only
-a failed repair resets to the frozen base and uses the established resolver.
-Either path continues through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5
-and Phase 5 steps.
+the pipeline keeps deterministic Phase 0 (already-applied and allowlist
+checks, no LLM), skips Phase 0.5 through Phase 1.5, starts at the cherry-pick,
+runs the mechanical pass and this fast resolver, and commits the candidate as
+the normal `Port` commit. Build/test then runs. A failed build enters the
+bounded Phase 4a repair loop on the fast candidate itself; only a failed repair
+resets to the frozen base and uses the established resolver. Either path
+continues through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5
+steps.
 
 ## Requirements
 
-- Git configured with the `diff3` conflict style:
-  ```bash
-  git config merge.conflictStyle diff3
-  ```
 - A repository or worktree that is already conflicted, or a commit to apply
-  with `--fix`.
+  with `--fix --write`.
+- Git's default merge style is accepted: the runner rebuilds the base section
+  with `git checkout --conflict=diff3` (write mode) or `git merge-file --diff3`
+  in memory (dry run). No `merge.conflictStyle` configuration is required.
 
 ## Usage
 
@@ -51,45 +56,75 @@ python -m auto_bug_fix.run_super_fast \
   --write
 ```
 
-Without `--write` the command is a dry run: it parses, relocates, calls the
-model, validates, and reports, but does not touch the working tree or index.
+Use the same model registry as the pipeline:
+
+```bash
+python -m auto_bug_fix.run_super_fast \
+  --repo /path/to/repo \
+  --models /path/to/models.yaml \
+  --profile deepseek41 \
+  --write
+```
+
+Without `--fix`, omitting `--write` is a dry run: it parses, relocates, calls
+the model, validates, and reports, but does not touch the working tree or
+index. With `--fix`, `--write` is required because the cherry-pick itself
+mutates the repository (it can create a commit or leave the tree
+mid-cherry-pick).
 
 Useful options:
 
 | Option | Meaning |
 |---|---|
 | `--context-lines` | Lines of surrounding context to preserve (default 3) |
-| `--min-similarity` | Minimum similarity for hunk relocation (default 0.6) |
-| `--no-locator` | Skip deterministic relocation |
+| `--no-locator` | Skip deterministic exact-context relocation |
 | `--no-mechanical` | Skip whole-file re-application when `--fix` is used |
-| `--json` | Machine-readable summary |
+| `--fail-fast` | Stop after the first file that cannot be resolved |
+| `--models` / `--profile` | Use the pipeline's `models.yaml` registry |
+| `--json` | Machine-readable summary with per-file provenance/diagnostics |
 
 ## Modules
 
-- `conflict.py` — `diff3` parser, `Conflict`/`Hunk` model, resolution
-  validation, replacement application.
-- `locator.py` — unified-patch parser, context matching, ambiguous-match
-  rejection, bottom-up hunk application.
-- `resolver.py` — per-conflict prompt, strict result extraction, validation,
-  batch application.
+- `conflict.py` — `diff3` parser, `Conflict` model, formatting normalization,
+  resolution validation, replacement application.
+- `locator.py` — unified-patch parser, exact-context matching, ambiguous-match
+  rejection, target-preserving bottom-up hunk application.
+- `resolver.py` — per-conflict prompt, strict result extraction, normalization,
+  validation, batch application.
 - `runner.py` — worktree orchestration: unmerged discovery, optional
-  cherry-pick, mechanical step, relocation, per-conflict resolution, staging.
+  cherry-pick, diff3 normalization, mechanical step, relocation, per-conflict
+  resolution, staging.
 
 ## Safety properties
 
 - A file is never partially written: one invalid conflict leaves the whole file
   untouched.
+- Relocation requires an exact context match. A fuzzy match could silently
+  overwrite a target hardening (for example `strnlen` -> `strlen`), so the
+  locator refuses it and defers to the model.
+- Only the patch's changed lines are spliced; target bytes on unchanged lines
+  are copied from the target.
 - A candidate is rejected when it does not preserve the head/tail context, is
-  unchanged, looks like a patch, or still contains conflict markers.
-- Relocation refuses low-similarity and ambiguous matches instead of guessing.
+  unchanged, looks like a patch, still contains conflict markers, only adds
+  comments to the target side, or is the incoming side verbatim. A target-only
+  change outside the fix's edited lines must survive.
+- Formatting drift the model is allowed to make is normalized: line endings
+  follow the file, a wrapping code fence is removed, and a trailing blank line
+  after the preserved tail context is dropped.
+- `git add` failures are reported, not silently treated as resolved.
 - Binary or unreadable files are reported and skipped.
-- The command does not commit. Review `git diff --cached` before continuing.
+- The resolver does not commit a resolution. Review `git diff --cached` before
+  continuing; a clean `--fix` cherry-pick is still a Git commit.
 
 ## Known limits
 
-- No build or test oracle is run by this path.
-- The parser expects `diff3` markers; merge-style markers are rejected.
+- No build or test oracle is run by the standalone path.
+- Model calls are one conflict at a time. The integrated path stops after the
+  first failed file because any failure triggers the established resolver.
 - Relocation is line-based; cross-file moves and build-system prerequisites
   remain outside this layer.
-- A model call is still required for conflicts that are not locally
-  relocatable.
+- The integrated path has no Phase 1 baseline, so a pre-existing test failure
+  can look new to Phase 4a.
+- Commit-series mode (`fix.commits`) is rejected with
+  `advanced.super_fast: true`; the per-commit repair lifecycle is not defined
+  for a series.

@@ -4,18 +4,21 @@
 """Orchestration for the fast, validated conflict path.
 
 The runner assumes a repository that is already in a conflicted state, or is
-given a commit to cherry-pick first.  It tries deterministic relocation, then
-one small model call per remaining conflict, and writes a file only when every
-conflict in it has a validated replacement.
+given a commit to cherry-pick first.  It normalizes conflicts to Git's
+``diff3`` style, tries deterministic relocation, then one small model call per
+remaining conflict, and writes a file only when every conflict in it has a
+validated replacement.
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from auto_bug_fix.git_tools import _run_git
+from auto_bug_fix.git_tools import _run_git, git_cherry_pick
 from auto_bug_fix.mechanical import try_resolve_file
 from auto_bug_fix.super_fast.conflict import (
     Conflict,
@@ -40,6 +43,8 @@ class FileOutcome:
     conflicts: int = 0
     mechanical_rung: str = ""
     error: str = ""
+    provenance: list[str] = field(default_factory=list)
+    diagnostics: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -80,6 +85,8 @@ class SuperFastRun:
                     "conflicts": item.conflicts,
                     "mechanical_rung": item.mechanical_rung,
                     "error": item.error,
+                    "provenance": list(item.provenance),
+                    "diagnostics": list(item.diagnostics),
                 }
                 for item in self.files
             ],
@@ -111,7 +118,7 @@ def _prepare_fix(repo: str, fix: str) -> _PrepareResult:
         return _PrepareResult(
             False, "repository has local changes; commit or stash first"
         )
-    result = _run_git(repo, ["cherry-pick", "-x", fix])
+    result = git_cherry_pick(repo, fix)
     if result.success:
         return _PrepareResult(True)
     if unmerged_paths(repo):
@@ -136,16 +143,83 @@ def _write_text(path: str, text: str) -> None:
     Path(path).write_bytes(text.encode("utf-8", "surrogateescape"))
 
 
-def _located_resolution(
-    conflict: Conflict, *, min_similarity: float
-) -> HunkResolution | None:
+def _has_conflict_markers(text: str) -> bool:
+    return "<<<<<<<" in text and ">>>>>>>" in text
+
+
+def _diff3_from_index(repo: str, path: str) -> str | None:
+    """Rebuild a diff3 conflict in memory from the index stages.
+
+    Used for dry runs, where rewriting the worktree to add the ``|||||||``
+    section would violate the no-write contract.
+    """
+
+    stages: dict[int, bytes] = {}
+    for stage in (1, 2, 3):
+        result = subprocess.run(
+            ["git", "show", f":{stage}:{path}"],
+            cwd=repo,
+            capture_output=True,
+        )
+        if result.returncode != 0 or b"\x00" in result.stdout[:8192]:
+            return None
+        stages[stage] = result.stdout
+
+    with tempfile.TemporaryDirectory(prefix="super-fast-diff3-") as temp_dir:
+        files: dict[int, str] = {}
+        for stage, name in ((2, "ours"), (1, "base"), (3, "theirs")):
+            target = os.path.join(temp_dir, name)
+            Path(target).write_bytes(stages[stage])
+            files[stage] = target
+        merged = subprocess.run(
+            [
+                "git",
+                "merge-file",
+                "-p",
+                "--diff3",
+                files[2],
+                files[1],
+                files[3],
+            ],
+            cwd=repo,
+            capture_output=True,
+        )
+    if not merged.stdout.strip():
+        return None
+    return merged.stdout.decode("utf-8", "surrogateescape")
+
+
+def _ensure_diff3(repo: str, path: str, text: str, *, write: bool) -> str:
+    """Return *text* with ``diff3`` conflict markers.
+
+    Git's default conflict style omits the base section the resolver needs.
+    In write mode the worktree is rebuilt with ``--conflict=diff3``; a dry run
+    rebuilds the same markers in memory and leaves the tree untouched.
+    """
+
+    try:
+        parse_conflicts(path, text)
+        return text
+    except ConflictParseError:
+        pass
+    if not _has_conflict_markers(text):
+        return text
+
+    if write:
+        result = _run_git(repo, ["checkout", "--conflict=diff3", "--", path])
+        if result.success:
+            updated = _read_text(os.path.join(repo, path))
+            if updated is not None:
+                return updated
+
+    rebuilt = _diff3_from_index(repo, path)
+    return rebuilt if rebuilt is not None else text
+
+
+def _located_resolution(conflict: Conflict) -> HunkResolution | None:
     """Try to apply the incoming patch to the local side without a model."""
 
-    result = locate_and_apply(
-        conflict.code,
-        conflict.patch,
-        min_similarity=min_similarity,
-    )
+    result = locate_and_apply(conflict.code, conflict.patch)
     if not result.applied:
         return None
     check = conflict.check_resolution(result.text)
@@ -160,13 +234,30 @@ def _located_resolution(
     )
 
 
+def _failed_diagnostics(resolutions: list[HunkResolution]) -> list[str]:
+    diagnostics: list[str] = []
+    for item in resolutions:
+        if item.ok:
+            continue
+        detail = (
+            f"{item.conflict.path}:{item.conflict.start_line}: "
+            f"{item.error or item.check.reason}"
+        )
+        if item.raw_response:
+            raw = item.raw_response.strip()
+            if len(raw) > 2000:
+                raw = raw[:2000] + "\n[TRUNCATED]"
+            detail += f"\nraw response:\n{raw}"
+        diagnostics.append(detail)
+    return diagnostics
+
+
 def _resolve_file(
     repo: str,
     path: str,
     complete: CompleteFn,
     *,
     context_lines: int,
-    min_similarity: float,
     model: str,
     use_locator: bool,
     write: bool,
@@ -175,6 +266,7 @@ def _resolve_file(
     text = _read_text(abs_path)
     if text is None:
         return FileOutcome(path, "skipped", error="binary or unreadable file")
+    text = _ensure_diff3(repo, path, text, write=write)
     try:
         conflicts = parse_conflicts(path, text, context_lines=context_lines)
     except ConflictParseError as exc:
@@ -184,11 +276,7 @@ def _resolve_file(
 
     resolutions: list[HunkResolution] = []
     for conflict in conflicts:
-        located = (
-            _located_resolution(conflict, min_similarity=min_similarity)
-            if use_locator
-            else None
-        )
+        located = _located_resolution(conflict) if use_locator else None
         resolutions.append(
             located
             if located is not None
@@ -197,20 +285,47 @@ def _resolve_file(
 
     failed = [item for item in resolutions if not item.ok]
     if failed:
-        details = "; ".join(
-            f"{item.conflict.start_line}: {item.error or item.check.reason}"
-            for item in failed
+        return FileOutcome(
+            path,
+            "failed",
+            conflicts=len(conflicts),
+            error="; ".join(
+                f"{item.conflict.start_line}: {item.error or item.check.reason}"
+                for item in failed
+            ),
+            diagnostics=_failed_diagnostics(resolutions),
         )
-        return FileOutcome(path, "failed", conflicts=len(conflicts), error=details)
 
     updated = apply_resolution_batch(text, resolutions)
+    if _has_conflict_markers(updated):
+        return FileOutcome(
+            path,
+            "failed",
+            conflicts=len(conflicts),
+            error="resolved text still contains conflict markers",
+        )
     if write:
         _write_text(abs_path, updated)
-        _run_git(repo, ["add", "--", path])
+        staged = _run_git(repo, ["add", "--", path])
+        if not staged.success:
+            return FileOutcome(
+                path,
+                "failed",
+                conflicts=len(conflicts),
+                error=f"git add failed: {staged.stderr.strip()}",
+                provenance=[
+                    f"{item.conflict.start_line}:{item.model or 'model'}"
+                    for item in resolutions
+                ],
+            )
     return FileOutcome(
         path,
         "resolved",
         conflicts=len(conflicts),
+        provenance=[
+            f"{item.conflict.start_line}:{item.model or 'model'}"
+            for item in resolutions
+        ],
     )
 
 
@@ -221,16 +336,20 @@ def resolve_repository(
     fix: str = "",
     model: str = "",
     context_lines: int = 3,
-    min_similarity: float = 0.6,
     write: bool = False,
     use_locator: bool = True,
     use_mechanical: bool = True,
+    stop_on_failure: bool = False,
 ) -> SuperFastRun:
     """Resolve conflicts in *repo* with the fast path.
 
     When ``fix`` is supplied the commit is cherry-picked first.  A clean pick
     returns a successful run without invoking the model.  Each remaining file
     is only written when every conflict in it produced a valid resolution.
+
+    ``stop_on_failure`` stops after the first file that cannot be resolved.
+    The pipeline uses it because any failure triggers the established resolver,
+    so sending every remaining file to the model would only spend tokens.
     """
 
     repo = os.path.abspath(os.path.expanduser(repo))
@@ -260,18 +379,18 @@ def resolve_repository(
             if rung:
                 run.files.append(FileOutcome(path, "mechanical", mechanical_rung=rung))
                 continue
-        run.files.append(
-            _resolve_file(
-                repo,
-                path,
-                complete,
-                context_lines=context_lines,
-                min_similarity=min_similarity,
-                model=model,
-                use_locator=use_locator,
-                write=write,
-            )
+        outcome = _resolve_file(
+            repo,
+            path,
+            complete,
+            context_lines=context_lines,
+            model=model,
+            use_locator=use_locator,
+            write=write,
         )
+        run.files.append(outcome)
+        if stop_on_failure and outcome.status not in {"resolved", "mechanical"}:
+            break
     return run
 
 

@@ -12,6 +12,9 @@ duplicate of every option.
 |---------|---------|
 | `python -m auto_bug_fix.run_bug_fix <case.yaml>` | Run the backport pipeline |
 | `python -m auto_bug_fix.run_bug_fix <case.yaml> --models PATH` | Explicit model registry |
+| `python -m auto_bug_fix.run_super_fast --repo DIR --model MODEL --write` | Resolve an existing conflict with the fast path |
+| `python -m auto_bug_fix.run_super_fast --repo DIR --fix COMMIT --write` | Cherry-pick then resolve with the fast path |
+| `python -m auto_bug_fix.run_super_fast --repo DIR --models PATH --profile ID --write` | Fast path using a pipeline model profile |
 | `python -m backport_scanner.run_scanner --config <scan.yaml>` | Scan refs for a missing fix |
 | `python -m backport_scanner.run_scanner --config <scan.yaml> --output report.json` | Also write JSON report |
 | `python -m backport_scanner.generate_config --config <scan.yaml> --mode generate --output-dir DIR` | Emit backport cases |

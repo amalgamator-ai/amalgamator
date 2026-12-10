@@ -56,13 +56,31 @@ def test_locate_rejects_ambiguous_context():
     assert "ambiguous" in result.reason
 
 
-def test_locate_rejects_low_similarity():
-    target = "totally\ndifferent\ncontent\n"
+def test_locate_rejects_changed_context():
+    target = "line1\nline2\nOLD\nline3\nline4\n"
 
-    result = locate_and_apply(target, _patch(), min_similarity=0.8)
+    result = locate_and_apply(target, _patch())
 
     assert not result.applied
-    assert "similarity" in result.reason
+    assert "exact context" in result.reason
+
+
+def test_locate_rejects_changed_whitespace():
+    target = "line1\nline2\n old \nline3\nline4\n"
+
+    result = locate_and_apply(target, _patch())
+
+    assert not result.applied
+    assert "exact context" in result.reason
+
+
+def test_locate_rejects_a_hunk_without_base_context():
+    patch = "--- a/f.c\n+++ b/f.c\n@@ -1,0 +2,1 @@\n+inserted\n"
+
+    result = locate_and_apply("a\n", patch)
+
+    assert not result.applied
+    assert "no base context" in result.reason
 
 
 def test_parse_patch_rejects_bad_hunk_counts():
