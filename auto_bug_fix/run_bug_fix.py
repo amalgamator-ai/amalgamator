@@ -6014,6 +6014,7 @@ def _apply_cherry_pick(
     ]
 
     best_strategy: tuple[_CherryPickStrategy, int] | None = None
+    empty_pick_seen = False
     for strat in strategies:
         result = git_cherry_pick(
             config.repo_path,
@@ -6024,6 +6025,11 @@ def _apply_cherry_pick(
         )
         status = git_status_porcelain(config.repo_path)
         uu_files = _conflicted_files(status)
+        combined_output = (
+            getattr(result, "stdout", "") + getattr(result, "stderr", "")
+        ).lower()
+        if not result.success and not uu_files and "now empty" in combined_output:
+            empty_pick_seen = True
 
         log.info(
             "%s: strategy %s: exit=%d, conflicts=%d, success=%s",
@@ -6072,6 +6078,15 @@ def _apply_cherry_pick(
         git_cherry_pick_abort(config.repo_path)
 
     if best_strategy is None:
+        # An empty pick is the cheap "nothing to do" case.  Without this,
+        # super-fast (which skips Phase 0's forward patch-id check) would fall
+        # into force-resolve and a Phase 4b agent loop for an already-applied
+        # fix.  The ancestry check also covers a fix that is already in HEAD's
+        # history but whose pick is empty for another reason.
+        if empty_pick_seen or git_is_ancestor(config.repo_path, commit, "HEAD"):
+            raise PipelineStop(
+                f"{label}: fix is already present on the target (empty cherry-pick)"
+            )
         raise PipelineEscalation(
             f"{label}: unmappable cherry-pick (all strategies failed)"
         )
@@ -9942,52 +9957,61 @@ def _run_pipeline_phases(
     fused_pre_red_ok = False
     if config.super_fast:
         log.info(
-            "super-fast: deterministic Phase 0 kept; skipping Phase 0.5 through "
-            "Phase 1.5 and starting at the cherry-pick"
+            "super-fast: skipping Phase 0 through Phase 1.5; starting at cherry-pick"
         )
         state.dossier.add(
             "Super-fast mode",
-            "Deterministic Phase 0 kept (already-applied and allowlist safety); "
-            "Phase 0.5 through Phase 1.5 skipped; starting at the cherry-pick.",
+            "Phase 0 through Phase 1.5 skipped; starting at the cherry-pick. "
+            "The operator allowlist is applied directly, and an empty/already-"
+            "applied cherry-pick stops instead of entering force-resolve.",
             "Phase 0",
         )
-    with tracker.phase("Phase 0 — Triage"):
-        triage_gates = phase_0_triage(config, claude_config, state)
-        state.dossier.add("Triage result", str(triage_gates), "Phase 0")
-        tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
-        tracker.record_gate("ancestry", triage_gates["ancestry"])
-
-        if config.evidence_checks:
-            try:
-                # With source == target (fix commit passed separately, e.g.
-                # unrelated-history setups) the scan would walk the target's
-                # entire history for upstream follow-ups — wrong corpus.
-                followup_ref = config.fix_upstream_ref or config.source_fix_commit
-                if git_rev_parse(
-                    config.repo_path, config.source_branch
-                ) != git_rev_parse(config.repo_path, config.target_branch):
-                    state.followup_fixes = scan_followup_fixes(
-                        config.repo_path, followup_ref, config.source_branch
-                    )
-                if state.followup_fixes:
-                    state.followup_fixes_commit = git_rev_parse(
-                        config.repo_path, config.source_fix_commit
-                    )
-            except Exception as e:
-                log.warning("Follow-up fix scan failed: %s", e)
-            if state.followup_fixes:
-                log.info(
-                    "Upstream has %d follow-up fixes to the ported commit",
-                    len(state.followup_fixes),
-                )
-                state.dossier.add(
-                    "Upstream follow-up fixes to the ported commit",
-                    "\n".join(state.followup_fixes),
-                    "Phase 0 — git log --grep 'Fixes:'",
-                )
-                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
-
+        if config.allowed_modules is not None:
+            state.allowed_modules = list(config.allowed_modules)
+            state.dossier.add(
+                "Operator allowlist",
+                "\n".join(state.allowed_modules) or "(empty)",
+                "Super-fast mode",
+            )
     if not config.super_fast:
+        with tracker.phase("Phase 0 — Triage"):
+            triage_gates = phase_0_triage(config, claude_config, state)
+            state.dossier.add("Triage result", str(triage_gates), "Phase 0")
+            tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
+            tracker.record_gate("ancestry", triage_gates["ancestry"])
+
+            if config.evidence_checks:
+                try:
+                    # With source == target (fix commit passed separately, e.g.
+                    # unrelated-history setups) the scan would walk the target's
+                    # entire history for upstream follow-ups — wrong corpus.
+                    followup_ref = config.fix_upstream_ref or config.source_fix_commit
+                    if git_rev_parse(
+                        config.repo_path, config.source_branch
+                    ) != git_rev_parse(config.repo_path, config.target_branch):
+                        state.followup_fixes = scan_followup_fixes(
+                            config.repo_path, followup_ref, config.source_branch
+                        )
+                    if state.followup_fixes:
+                        state.followup_fixes_commit = git_rev_parse(
+                            config.repo_path, config.source_fix_commit
+                        )
+                except Exception as e:
+                    log.warning("Follow-up fix scan failed: %s", e)
+                if state.followup_fixes:
+                    log.info(
+                        "Upstream has %d follow-up fixes to the ported commit",
+                        len(state.followup_fixes),
+                    )
+                    state.dossier.add(
+                        "Upstream follow-up fixes to the ported commit",
+                        "\n".join(state.followup_fixes),
+                        "Phase 0 — git log --grep 'Fixes:'",
+                    )
+                    tracker.record_gate(
+                        "followup_fixes", str(len(state.followup_fixes))
+                    )
+
         with tracker.phase("Phase 0.5 — Semantic triage"):
             assessment: dict = {}
             fused_pre_red_ok = False

@@ -11,6 +11,7 @@ from auto_bug_fix.run_bug_fix import (
     PipelineEscalation,
     PipelineState,
     PipelineStop,
+    _apply_cherry_pick,
     _clean_untracked_fix_paths,
     _phase_4_can_reuse,
     _repair_touched_paths,
@@ -228,7 +229,7 @@ def test_super_fast_does_not_re_resolve_after_finalize_escalation(
         _call_fast(config, claude_cfg, state, tracker)
 
 
-def test_super_fast_pipeline_keeps_phase_0_and_skips_0_5_through_1_5(
+def test_super_fast_pipeline_skips_phase_0_through_1_5(
     tmp_path, bug_cfg, claude_cfg, mocker
 ):
     config = replace(
@@ -238,15 +239,13 @@ def test_super_fast_pipeline_keeps_phase_0_and_skips_0_5_through_1_5(
         build_dir=str(tmp_path),
         frozen_target_sha="basesha",
         evidence_checks=False,
+        allowed_modules=["lib/url.c"],
     )
     state = PipelineState()
     tracker = _tracker(tmp_path)
 
-    phase_0 = mocker.patch(
-        "auto_bug_fix.run_bug_fix.phase_0_triage",
-        return_value={"forward_patch_id": "not_found", "ancestry": "affected"},
-    )
     for name in (
+        "phase_0_triage",
         "phase_0_5_semantic_triage",
         "phase_0_5c_test_port",
         "phase_1_baseline_and_red",
@@ -286,12 +285,12 @@ def test_super_fast_pipeline_keeps_phase_0_and_skips_0_5_through_1_5(
 
     _dossier, run_tracker = _run_pipeline_phases(config, claude_cfg, state, tracker)
 
-    phase_0.assert_called_once()
     cherry_pick.assert_called_once()
     assert run_tracker.outcome == "success"
     assert _gates(run_tracker)["super_fast"] == "on"
-    assert _gates(run_tracker)["forward_patch_id"] == "not_found"
+    assert state.allowed_modules == ["lib/url.c"]
     assert any(item.label == "Super-fast mode" for item in state.dossier.items)
+    assert any(item.label == "Operator allowlist" for item in state.dossier.items)
 
 
 def _git(repo: Path, *args: str, check: bool = True):
@@ -378,6 +377,45 @@ def test_super_fast_fallback_aborts_resets_and_repicks_with_real_git(
     assert calls == 2
     assert (repo / "f.c").read_text(encoding="utf-8") == "value = merged;\n"
     assert _gates(tracker)["resolution_mode"] == "mechanical"
+
+
+def test_empty_pick_stops_instead_of_escalating_to_force_resolve(tmp_path, bug_cfg):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "f.c").write_text("value = base;\n", encoding="utf-8")
+    _git(repo, "add", "f.c")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "f.c").write_text("value = fixed;\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    # The same content is already on the target, but the fix commit is not an
+    # ancestor: the cherry-pick is empty for content reasons, not ancestry.
+    (repo / "f.c").write_text("value = fixed;\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "already applied independently")
+
+    config = replace(
+        bug_cfg,
+        super_fast=True,
+        repo_path=str(repo),
+        build_dir=str(repo),
+        source_branch="fix",
+        target_branch="main",
+        source_fix_commit=fix,
+    )
+
+    with pytest.raises(PipelineStop, match="already present"):
+        _apply_cherry_pick(
+            config,
+            PipelineState(),
+            fix,
+            "main commit",
+            set(),
+        )
 
 
 def test_clean_untracked_fix_paths_only_removes_blockers(tmp_path):

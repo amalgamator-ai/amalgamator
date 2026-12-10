@@ -18,10 +18,11 @@ clean cherry-pick commit or leave a conflicting pick in progress; that is the
 Git operation, not a resolution commit.)
 
 The package also backs the pipeline's `advanced.super_fast: true` mode. There,
-the pipeline keeps deterministic Phase 0 (already-applied and allowlist
-checks, no LLM), skips Phase 0.5 through Phase 1.5, starts at the cherry-pick,
-runs the mechanical pass and this fast resolver, and commits the candidate as
-the normal `Port` commit. Build/test then runs. A failed build enters the
+the pipeline skips Phase 0 through Phase 1.5, starts at the cherry-pick, runs
+the mechanical pass and this fast resolver, and commits the candidate as the
+normal `Port` commit. The explicit operator allowlist is applied directly; an
+empty/already-applied cherry-pick stops with `PipelineStop` instead of entering
+force-resolve and Phase 4b. Build/test then runs. A failed build enters the
 bounded Phase 4a repair loop on the fast candidate itself; only a failed repair
 resets to the frozen base and uses the established resolver. Either path
 continues through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5
@@ -123,8 +124,9 @@ Useful options:
   first failed file because any failure triggers the established resolver.
 - Relocation is line-based; cross-file moves and build-system prerequisites
   remain outside this layer.
-- The integrated path has no Phase 1 baseline, so a pre-existing test failure
-  can look new to Phase 4a.
+- The integrated path has no Phase 0 triage and no Phase 1 baseline, so a
+  pre-existing test failure can look new to Phase 4a. An already-applied fix is
+  detected by the empty cherry-pick result, not by a pre-pick patch-id check.
 - Commit-series mode (`fix.commits`) is rejected with
   `advanced.super_fast: true`; the per-commit repair lifecycle is not defined
   for a series.

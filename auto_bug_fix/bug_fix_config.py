@@ -83,11 +83,12 @@ class BugFixConfig:
     # one agent session. 3a.2 still runs as a separate blind review; the
     # deterministic 3a.1 post-passes are skipped. Phase 4 verification runs.
     fused_resolution: bool = False
-    # Keep deterministic Phase 0 (already-applied and allowlist safety), skip
-    # Phase 0.5 through Phase 1.5, resolve locally, then run build/test.  A
-    # failed build repairs the fast candidate in place; the established
-    # resolver is the last resort after that bounded repair also fails.
-    # Single-commit fixes only; fix.commits series mode rejects this flag.
+    # Skip Phase 0 through Phase 1.5 and start at the cherry-pick.  The
+    # explicit operator allowlist is applied directly; an empty/already-applied
+    # pick stops cheaply instead of entering force-resolve.  A failed build
+    # repairs the fast candidate in place; the established resolver is the last
+    # resort after that bounded repair also fails.  Single-commit fixes only;
+    # fix.commits series mode rejects this flag.
     super_fast: bool = False
     # Collapse semantic triage, prerequisite porting, and test port into one
     # pre-RED agent session with deterministic evidence and post-validation.
