@@ -17,16 +17,24 @@ equivalence. Those remain the caller's responsibility. (`--fix` may create a
 clean cherry-pick commit or leave a conflicting pick in progress; that is the
 Git operation, not a resolution commit.)
 
-The package also backs the pipeline's `advanced.turbo: true` mode. There,
-the pipeline skips Phase 0 through Phase 1.5, starts at the cherry-pick, runs
-the mechanical pass and this turbo resolver, and commits the candidate as the
-normal `Port` commit. The explicit operator allowlist is applied directly; an
-empty/already-applied cherry-pick stops with `PipelineStop` instead of entering
-force-resolve and Phase 4b. Build/test then runs. A failed build enters the
-bounded Phase 4a repair loop on the turbo candidate itself; only a failed repair
-resets to the frozen base and uses the established resolver. Either path
-continues through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5
-steps.
+The package also backs the pipeline's `advanced.turbo: true` mode.
+
+For a **single commit**, the pipeline skips Phase 0 through Phase 1.5, starts
+at the cherry-pick, runs the mechanical pass and this turbo resolver, and
+commits the candidate as the normal `Port` commit. The explicit operator
+allowlist is applied directly; an empty/already-applied cherry-pick stops with
+`PipelineStop` instead of entering force-resolve and Phase 4b. Build/test then
+runs. A failed build enters the bounded Phase 4a repair loop on the turbo
+candidate itself; only a failed repair resets to the frozen base and uses the
+established resolver.
+
+With **`fix.commits`**, turbo is the per-commit resolver inside the existing
+series loop. Phase 0.5 triage, cluster planning, the skip/drop policy, and test
+port are kept; commits are applied one at a time (batching is disabled); each
+conflicted commit is resolved and committed, but build/test and Phase 4a are
+deferred until the series (or cluster) is complete. A failed turbo commit falls
+back to the established resolver for that commit only. Either mode continues
+through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5 steps.
 
 ## Requirements
 
@@ -127,9 +135,9 @@ Useful options:
   first failed file because any failure triggers the established resolver.
 - Relocation is line-based; cross-file moves and build-system prerequisites
   remain outside this layer.
-- The integrated path has no Phase 0 triage and no Phase 1 baseline, so a
+- Single-commit turbo has no Phase 0 triage and no Phase 1 baseline, so a
   pre-existing test failure can look new to Phase 4a. An already-applied fix is
   detected by the empty cherry-pick result, not by a pre-pick patch-id check.
-- Commit-series mode (`fix.commits`) is rejected with
-  `advanced.turbo: true`; the per-commit repair lifecycle is not defined
-  for a series.
+- Series turbo keeps Phase 0/0.5 and the series policy but still has no Phase 1
+  baseline. It disables batching, defers build/test and Phase 4a to the end,
+  and still runs the per-commit post-resolution check and blind review.

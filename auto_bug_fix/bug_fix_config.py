@@ -83,12 +83,11 @@ class BugFixConfig:
     # one agent session. 3a.2 still runs as a separate blind review; the
     # deterministic 3a.1 post-passes are skipped. Phase 4 verification runs.
     fused_resolution: bool = False
-    # Skip Phase 0 through Phase 1.5 and start at the cherry-pick.  The
-    # explicit operator allowlist is applied directly; an empty/already-applied
-    # pick stops cheaply instead of entering force-resolve.  A failed build
-    # repairs the turbo candidate in place; the established resolver is the last
-    # resort after that bounded repair also fails.  Single-commit fixes only;
-    # fix.commits series mode rejects this flag.
+    # Single commit: skip Phase 0 through Phase 1.5, resolve locally, then
+    # build/test and repair in place; the established resolver is the last
+    # resort.  With fix.commits, turbo is a per-commit resolver inside the
+    # series loop: keep the series' triage/cluster/skip/drop policy, defer
+    # build/test and Phase 4a to the end, and fall back per commit.
     turbo: bool = False
     # Collapse semantic triage, prerequisite porting, and test port into one
     # pre-RED agent session with deterministic evidence and post-validation.

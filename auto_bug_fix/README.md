@@ -87,9 +87,9 @@ advanced:
   turbo: true
 ```
 
-In this mode the pipeline **skips Phase 0 through Phase 1.5** and starts at
-the cherry-pick. It runs the mechanical pass, the turbo resolver, and a
-build/test check. The explicit operator allowlist is applied directly to the
+For a single fix commit, this mode **skips Phase 0 through Phase 1.5** and
+starts at the cherry-pick. It runs the mechanical pass, the turbo resolver, and
+a build/test check. The explicit operator allowlist is applied directly to the
 state, and an empty/already-applied cherry-pick stops with `PipelineStop`
 instead of entering force-resolve and Phase 4b. The turbo candidate is committed
 as the normal `Port` commit before Phase 4a, so a repair is a separate fixup
@@ -118,9 +118,16 @@ Phase 4a runs the project's build and tests. Phase 4 reuses that result when
 finalization did not change the tree; otherwise it runs again. This mode does
 not run Phase 0 triage, the Phase 1 baseline, semantic triage, prerequisite
 discovery, test port, or RED, so a pre-existing failure can still look new to
-Phase 4a. Commit-series mode (`fix.commits`) rejects
-`advanced.turbo` at config load because the turbo path's per-commit repair
-lifecycle is not defined for a series.
+Phase 4a.
+
+With `fix.commits`, turbo is a **per-commit resolver inside the series loop**.
+Phase 0.5 triage, cluster planning, the skip/drop policy, and test port are
+kept; commits are applied one at a time (batching is disabled for turbo); the
+per-commit turbo resolution commits each `Port` but does **not** run build/test
+or Phase 4a after every intermediate commit. Build/test and Phase 4a run once
+after the series (or per cluster), and a failed turbo commit falls back to the
+established resolver for that commit. This preserves the series boundaries
+without turning every intermediate state into a build/test/repair cycle.
 
 ### Deterministic safety nets (Phase 3a)
 

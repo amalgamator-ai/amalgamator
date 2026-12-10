@@ -71,7 +71,7 @@ def _patch_turbo_repo(mocker):
     )
 
 
-def _call_turbo(config, claude_cfg, state, tracker):
+def _call_turbo(config, claude_cfg, state, tracker, *, defer_verify=False):
     with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
         return _try_turbo_resolution(
             config,
@@ -82,6 +82,7 @@ def _call_turbo(config, claude_cfg, state, tracker):
             "main commit",
             [],
             "basesha",
+            defer_verify=defer_verify,
         )
 
 
@@ -168,6 +169,33 @@ def test_turbo_commits_port_before_repair_then_finalizes(
     assert _gates(tracker)["turbo_port_commit"] == "created"
     assert _gates(tracker)["turbo_repair"] == "passed"
     assert _gates(tracker)["resolution_mode"] == "turbo"
+
+
+def test_turbo_series_defers_phase4a(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(
+        bug_cfg,
+        turbo=True,
+        build_command="make",
+        test_command="make test",
+    )
+    state = PipelineState()
+    tracker = _tracker(tmp_path)
+    _patch_turbo_success(mocker)
+    _patch_turbo_repo(mocker)
+    mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="diff")
+    mocker.patch("auto_bug_fix.run_bug_fix.create_context_str", return_value="ctx")
+    repair = mocker.patch("auto_bug_fix.run_bug_fix.phase_4a_build_recovery")
+    finalize = mocker.patch(
+        "auto_bug_fix.run_bug_fix._finalize_resolution", return_value="resolved"
+    )
+
+    accepted = _call_turbo(config, claude_cfg, state, tracker, defer_verify=True)
+
+    assert accepted
+    repair.assert_not_called()
+    finalize.assert_called_once()
+    assert _gates(tracker)["turbo_repair"] == "deferred"
+    assert _gates(tracker)["turbo_phase4_reuse"] == "deferred"
 
 
 def test_turbo_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):
@@ -289,6 +317,109 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
     assert state.allowed_modules == ["lib/url.c"]
     assert any(item.label == "Turbo mode" for item in state.dossier.items)
     assert any(item.label == "Operator allowlist" for item in state.dossier.items)
+
+
+def test_cherry_pick_passes_defer_turbo_verify(tmp_path, bug_cfg, claude_cfg, mocker):
+    config = replace(
+        bug_cfg,
+        turbo=True,
+        source_fix_commits=["commit1", "commit2"],
+    )
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._apply_cherry_pick",
+        return_value=("conflicts", ["f.c"], []),
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix.git_rev_parse", return_value="basesha")
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._resolve_conflicts_mechanically",
+        return_value=["f.c"],
+    )
+    turbo = mocker.patch(
+        "auto_bug_fix.run_bug_fix._try_turbo_resolution", return_value=True
+    )
+
+    result = cherry_pick_and_resolve(
+        config,
+        claude_cfg,
+        PipelineState(),
+        None,
+        commit="commit1",
+        label="commit 1/2",
+        defer_turbo_verify=True,
+    )
+
+    assert result == "resolved"
+    assert turbo.call_args.kwargs["defer_verify"] is True
+
+
+def test_turbo_series_keeps_policy_and_defers_verify(
+    tmp_path, bug_cfg, claude_cfg, mocker
+):
+    config = replace(
+        bug_cfg,
+        turbo=True,
+        source_fix_commit="commit1",
+        source_fix_commits=["commit1", "commit2"],
+        repo_path=str(tmp_path),
+        build_dir=str(tmp_path),
+        frozen_target_sha="basesha",
+        evidence_checks=False,
+        fused_pre_red=False,
+        batch_conflicting_commits=True,
+    )
+    state = PipelineState()
+    tracker = _tracker(tmp_path)
+
+    triage = mocker.patch(
+        "auto_bug_fix.run_bug_fix.phase_0_triage",
+        return_value={"forward_patch_id": "not_found", "ancestry": "affected"},
+    )
+    semantic = mocker.patch(
+        "auto_bug_fix.run_bug_fix.phase_0_5_semantic_triage", return_value={}
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix._series_triage_assessment", return_value={})
+    mocker.patch("auto_bug_fix.run_bug_fix._ensure_series_clusters")
+    cleanup = mocker.patch("auto_bug_fix.run_bug_fix._pre_cherry_pick_cleanup")
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix.phase_1_baseline_and_red",
+        side_effect=AssertionError("Phase 1 must not run for turbo series"),
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix._protected_refs", return_value={})
+    mocker.patch("auto_bug_fix.run_bug_fix._restore_protected_refs")
+    mocker.patch("auto_bug_fix.run_bug_fix._prepare_series_clusters", return_value=[])
+    cherry_pick = mocker.patch(
+        "auto_bug_fix.run_bug_fix.cherry_pick_and_resolve", return_value="clean"
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="")
+    mocker.patch("auto_bug_fix.run_bug_fix.phase_4_verify", return_value=True)
+    mocker.patch("auto_bug_fix.run_bug_fix._record_verify_gate")
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix.phase_4_5_semantic_equivalence",
+        return_value="content-identical",
+    )
+    mocker.patch("auto_bug_fix.run_bug_fix._squashed_backport_range", return_value=None)
+    mocker.patch("auto_bug_fix.run_bug_fix.run_range_diff", return_value="")
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._export_candidate_patch_bytes", return_value=b""
+    )
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._backport_completeness",
+        return_value=("success", ""),
+    )
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._force_resolve_outcome",
+        side_effect=lambda _config, _state, outcome, detail: (outcome, detail),
+    )
+
+    _dossier, run_tracker = _run_pipeline_phases(config, claude_cfg, state, tracker)
+
+    triage.assert_called_once()
+    semantic.assert_called_once()
+    cleanup.assert_called_once()
+    assert cherry_pick.call_count == 2
+    assert all(call.kwargs["defer_turbo_verify"] for call in cherry_pick.call_args_list)
+    assert _gates(run_tracker)["turbo_series"] == "on"
+    assert run_tracker.outcome == "success"
 
 
 def _git(repo: Path, *args: str, check: bool = True):

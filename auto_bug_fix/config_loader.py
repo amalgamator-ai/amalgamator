@@ -468,16 +468,7 @@ def parse_bug_fix_config(
             str(commit).strip() for commit in fix.get("commits") or []
         ]
 
-    # Series mode applies each upstream commit separately and deliberately
-    # waits for the last one before build/test.  The turbo path is a single-pick
-    # accelerator with per-commit repair, so the combination has no defined
-    # semantics.  Reject it instead of silently running the wrong lifecycle.
     turbo = bool(advanced.get("turbo", False))
-    if turbo and source_fix_commits:
-        raise ConfigError(
-            "advanced.turbo is only supported for a single fix commit; "
-            "disable it for fix.commits series mode"
-        )
 
     # External resolver context: optional Markdown file with prior
     # resolver output + deterministic check findings. Missing file is a

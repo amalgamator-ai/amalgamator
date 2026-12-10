@@ -22,6 +22,25 @@ The difference is therefore **input granularity**, not “squashing” the final
 patch. A single merge-commit diff is harder to map than 19 small commits whose
 conflicts are resolved against the progressively updated tree.
 
+## Turbo as the per-commit resolver
+
+`advanced.turbo: true` with `fix.commits` does **not** squash the series and
+does **not** run turbo's single-pick build/test/Phase 4a lifecycle per commit.
+Turbo is used only for the conflict resolution of each commit, inside the
+existing series loop:
+
+- Phase 0.5 triage, cluster planning, skip/drop, and test port are kept;
+- commits are applied one at a time (batching is disabled, because turbo's
+  prompt assumes one fix diff);
+- each resolved commit is committed as a normal `Port` commit;
+- build/test and Phase 4a are deferred to the final Phase 4, or to the
+  per-cluster verify policy;
+- if turbo fails on a commit, the existing resolver handles that commit and
+  the series continues.
+
+This preserves series boundaries without turning every intermediate commit
+into a build/test/repair cycle.
+
 ## Proposal
 
 Add an optional `fix.commits` list:
