@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatch
@@ -381,6 +381,7 @@ from auto_bug_fix.git_tools import (
     COAUTHOR_TRAILERS as _COAUTHOR_TRAILERS,
 )
 from auto_bug_fix.git_tools import (
+    _pick_left_nothing_to_apply,
     _run_git,
     git_cat_file_exists,
     git_cherry_pick,
@@ -752,6 +753,24 @@ class PipelineState:
     # Set when the single-session resolver completed the resolution, internal
     # review, and regeneration; Phase 3b is then skipped.
     fused_resolution_ran: bool = False
+    # Turbo Phase 4a verified this exact tree.  If finalization did not
+    # amend it, Phase 4 can reuse the result instead of paying for the same
+    # build and tests twice.
+    turbo_verified_head: str = ""
+    turbo_verified_clean: bool = False
+    turbo_phase4_reuse: bool = False
+    # SHA of the Port commit produced by turbo for the current pick.  Empty
+    # after a turbo fallback, so the established resolver's commits are not
+    # mistaken for Phase 4a repair commits.
+    turbo_port_commit_sha: str = ""
+    # Series-mode counters; per-commit gate names are overwritten inside one
+    # cherry-pick phase, so aggregate them for the run summary.
+    turbo_series_attempts: int = 0
+    turbo_series_resolved: int = 0
+    turbo_series_fallback: int = 0
+    turbo_series_model_calls: int = 0
+    turbo_series_seconds: float = 0.0
+    turbo_series_port_commits: int = 0
 
 
 def phase_0_triage(
@@ -831,6 +850,48 @@ def phase_0_triage(
         state.allowed_modules = config.allowed_modules
 
     return {"forward_patch_id": "not_found", "ancestry": ancestry_status}
+
+
+def _scan_followup_fixes(
+    config: BugFixConfig,
+    state: PipelineState,
+    tracker,
+) -> None:
+    """Record upstream ``Fixes:`` commits that follow the ported fix.
+
+    Single-commit turbo skips Phase 0, but this is one ``git log --grep`` and
+    its result feeds the evidence report, the fallback prompt, and the human
+    dossier.  It must not depend on which phase is doing the triage.
+    """
+
+    if not config.evidence_checks:
+        return
+    try:
+        followup_ref = config.fix_upstream_ref or config.source_fix_commit
+        if git_rev_parse(config.repo_path, config.source_branch) != git_rev_parse(
+            config.repo_path, config.target_branch
+        ):
+            state.followup_fixes = scan_followup_fixes(
+                config.repo_path, followup_ref, config.source_branch
+            )
+        if state.followup_fixes:
+            state.followup_fixes_commit = git_rev_parse(
+                config.repo_path, config.source_fix_commit
+            )
+    except Exception as e:
+        log.warning("Follow-up fix scan failed: %s", e)
+    if state.followup_fixes:
+        log.info(
+            "Upstream has %d follow-up fixes to the ported commit",
+            len(state.followup_fixes),
+        )
+        state.dossier.add(
+            "Upstream follow-up fixes to the ported commit",
+            "\n".join(state.followup_fixes),
+            "Phase 0 — git log --grep 'Fixes:'",
+        )
+        if tracker:
+            tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
 
 
 def _diff_char_caps(config: BugFixConfig) -> tuple[int, int]:
@@ -1963,6 +2024,68 @@ def _discard_fused_session(repo: str, base_head: str) -> bool:
         )
         return False
     return True
+
+
+def _clean_new_untracked_paths(
+    config: BugFixConfig, before: set[str] | None
+) -> list[str]:
+    """Remove untracked paths created after *before*; preserve the rest."""
+
+    if before is None:
+        return []
+    repo = config.repo_path
+    current = set(_untracked_paths(repo))
+    new_paths = sorted(current - before)
+    if not new_paths:
+        return []
+    log.warning(
+        "Removing %d untracked path(s) created by the failed turbo/4a session: %s",
+        len(new_paths),
+        ", ".join(new_paths[:10]),
+    )
+    if not _run_git_pathspec_batches(config, ["clean", "-fd", "--"], new_paths):
+        log.warning(
+            "Could not remove every untracked path created by the failed session"
+        )
+    return new_paths
+
+
+def _clean_untracked_fix_paths(config: BugFixConfig, commit: str) -> list[str]:
+    """Remove only untracked paths that would block re-applying *commit*.
+
+    A failed resolver or a build/test repair can leave untracked files behind
+    after ``git reset --hard``.  A blanket ``git clean -fd`` would also delete
+    the caller's unrelated untracked work, so this is scoped to paths the fix
+    itself writes.  Paths are literal pathspecs: a filename such as
+    ``test[0-9].txt`` must not glob-delete a pre-existing ``test1.txt``.
+    """
+
+    repo = config.repo_path
+    status = git_status_porcelain_all(repo)
+    if not status.success:
+        return []
+    untracked: set[str] = set()
+    for line in status.stdout.splitlines():
+        if not line.startswith("?? "):
+            continue
+        path, _rename_source = _porcelain_line_paths(line)
+        if path:
+            untracked.add(path)
+    if not untracked:
+        return []
+
+    fix_paths = set(_git_lines(repo, "diff", "--name-only", f"{commit}^1", commit))
+    blockers = sorted(untracked & fix_paths)
+    if not blockers:
+        return []
+    log.warning(
+        "Removing %d untracked path(s) that would block the re-pick: %s",
+        len(blockers),
+        ", ".join(blockers[:10]),
+    )
+    if not _run_git_pathspec_batches(config, ["clean", "-fd", "--"], blockers):
+        log.warning("Could not remove every untracked path that blocks the re-pick")
+    return blockers
 
 
 def _protected_refs(repo: str, refs: tuple[str, ...]) -> dict[str, str]:
@@ -3451,35 +3574,22 @@ def _run_build_and_test(
                 config.test_command,
             )
             return False, build_stdout, build_stderr, test_stdout, test_stderr, ""
-        failures = parse_test_failures(test_stdout, test_stderr)
-        if failures:
-            # Named failures — the baseline says which of them are pre-existing.
-            passed, _ = check_regression(failures, state.baseline)
-        elif test_exit != 0:
-            # The command failed but produced nothing the parser recognized, so
-            # there is nothing to compare against the baseline. Treating that as
-            # a pass would let any failing test command through. Excuse it only
-            # if the baseline failed the same opaque way — the same rule the
-            # lint check below already applies.
-            passed = state.baseline_test_exit != 0
-            if passed:
-                log.info(
-                    "Test command failed (exit %d) with no parseable failures, "
-                    "but the baseline failed the same way — treating as "
-                    "pre-existing: %s",
-                    test_exit,
-                    config.test_command,
-                )
-            else:
-                log.warning(
-                    "Test command failed (exit %d) with no parseable "
-                    "failures and a clean baseline — treating as a "
-                    "verification failure: %s",
-                    test_exit,
-                    config.test_command,
-                )
-        else:
-            passed = True
+        passed = _test_exit_counts_as_pass(test_exit, test_stdout, test_stderr, state)
+        if passed and test_exit != 0:
+            log.info(
+                "Test command failed (exit %d) with no parseable failures, "
+                "but the baseline failed the same way — treating as "
+                "pre-existing: %s",
+                test_exit,
+                config.test_command,
+            )
+        elif not passed:
+            log.warning(
+                "Test command failed (exit %d) — treating as a verification "
+                "failure: %s",
+                test_exit,
+                config.test_command,
+            )
     else:
         passed = True
 
@@ -3526,6 +3636,17 @@ def _run_build_and_test(
                 )
             _record_lint_advisory(state, lint_cmd, lint_output)
 
+    _record_allowlist_advisories(config, state)
+    return True, build_stdout, build_stderr, test_stdout, test_stderr, ""
+
+
+def _record_allowlist_advisories(config: BugFixConfig, state: PipelineState) -> None:
+    """Log the advisory allowlist and test-file-veto checks.
+
+    Split out of ``_run_build_and_test`` so the turbo Phase 4 reuse path
+    keeps the same evidence without rerunning the build and tests.
+    """
+
     repo = config.repo_path
     ok, extra_files = enforce_allowlist(
         repo, state.allowed_modules, config.disallowed_modules
@@ -3535,7 +3656,6 @@ def _run_build_and_test(
     test_ok, vetoed = enforce_test_file_veto(repo, state.seed)
     if not test_ok:
         log.info("Test files modified outside seed (advisory): %s", vetoed)
-    return True, build_stdout, build_stderr, test_stdout, test_stderr, ""
 
 
 def _record_verify_failure(
@@ -4998,6 +5118,31 @@ def _repair_known_formatter_failures(
     return remaining
 
 
+def _test_exit_counts_as_pass(
+    test_exit: int,
+    test_stdout: str,
+    test_stderr: str,
+    state: PipelineState,
+) -> bool:
+    """Shared build/test pass rule, including opaque non-zero exits.
+
+    A test command that exits non-zero with no parseable failures is a failure
+    unless the baseline failed the same opaque way.  The old Phase 4a loop used
+    this rule but the after-loop final check did not, so a final-attempt opaque
+    failure could be reported as a pass and reused by Phase 4.
+    """
+
+    if test_exit == TIMEOUT_EXIT_CODE:
+        return False
+    failures = parse_test_failures(test_stdout, test_stderr)
+    if failures:
+        passed, _ = check_regression(failures, state.baseline)
+        return passed
+    if test_exit != 0:
+        return state.baseline_test_exit != 0
+    return True
+
+
 def phase_4a_build_recovery(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -5025,19 +5170,10 @@ def phase_4a_build_recovery(
                 config.test_command, config.build_dir, timeout=config.command_timeout
             )
 
-            failures = parse_test_failures(test_stdout, test_stderr)
-            if failures:
-                passed, _ = check_regression(failures, state.baseline)
-            elif test_exit != 0:
-                # A non-zero exit with nothing the parser recognizes (link
-                # error, missing tool) is a failure, not a pass: 4a would
-                # otherwise report a broken tree as repaired and spend a
-                # cycle. Excuse it only when the baseline failed the same
-                # opaque way.
-                passed = state.baseline_test_exit != 0
-            else:
-                passed = True
-            if test_exit != TIMEOUT_EXIT_CODE and passed:
+            passed = _test_exit_counts_as_pass(
+                test_exit, test_stdout, test_stderr, state
+            )
+            if passed:
                 log.info("Phase 4a: build+test passed on attempt %d", attempt)
                 # A passing attempt supersedes the ones before it: leaving
                 # their errors in <previous_failures> would tell 4b to start
@@ -5094,6 +5230,11 @@ def phase_4a_build_recovery(
         # does not report an untracked path — comparing only its output would
         # read that fix as "no changes" and abort before it is committed.
         pre_fix_dirt = _dirty_paths(config)
+        pre_fix_hashes = (
+            _hash_worktree_paths(config, sorted(pre_fix_dirt[0] | pre_fix_dirt[1]))
+            if pre_fix_dirt is not None
+            else None
+        )
 
         prompt = BuildErrorRecoveryPrompt(
             context=context,
@@ -5130,15 +5271,24 @@ def phase_4a_build_recovery(
             )
 
         post_fix_dirt = _dirty_paths(config)
+        post_fix_hashes = (
+            _hash_worktree_paths(config, sorted(post_fix_dirt[0] | post_fix_dirt[1]))
+            if post_fix_dirt is not None
+            else None
+        )
         if (
             pre_fix_dirt is not None
             and post_fix_dirt is not None
             and post_fix_dirt == pre_fix_dirt
+            and post_fix_hashes == pre_fix_hashes
             and git_rev_parse(config.repo_path, "HEAD") == head_before_agent
         ):
             # Both readings are needed: an agent that committed for itself
             # leaves the same clean worktree as one that did nothing, and
-            # treating that as CANNOT_FIX aborts a run that has work.
+            # treating that as CANNOT_FIX aborts a run that has work.  The
+            # path set alone is not enough: a recovery edit often changes a
+            # file that was already dirty (for example a prior resolver's
+            # candidate), so compare content hashes too.
             raise PipelineEscalation(
                 "Phase 4a: agent made no changes — likely CANNOT_FIX"
             )
@@ -5163,9 +5313,7 @@ def phase_4a_build_recovery(
             config.test_command, config.build_dir, timeout=config.command_timeout
         )
 
-        failures = parse_test_failures(test_stdout, test_stderr)
-        no_regression, _ = check_regression(failures, state.baseline)
-        if test_exit != TIMEOUT_EXIT_CODE and no_regression:
+        if _test_exit_counts_as_pass(test_exit, test_stdout, test_stderr, state):
             log.info("Phase 4a: build+test passed after final attempt")
             _discard_or_escalate(config, baseline, state, "Phase 4a final attempt")
             return
@@ -5949,6 +6097,7 @@ def _apply_cherry_pick(
     ]
 
     best_strategy: tuple[_CherryPickStrategy, int] | None = None
+    empty_pick_seen = False
     for strat in strategies:
         result = git_cherry_pick(
             config.repo_path,
@@ -5959,6 +6108,14 @@ def _apply_cherry_pick(
         )
         status = git_status_porcelain(config.repo_path)
         uu_files = _conflicted_files(status)
+        if (
+            not result.success
+            and not uu_files
+            and _pick_left_nothing_to_apply(config.repo_path, commit)
+        ):
+            # State-based, not English prose: git's "now empty" advice is
+            # translated on RHEL/Fedora.
+            empty_pick_seen = True
 
         log.info(
             "%s: strategy %s: exit=%d, conflicts=%d, success=%s",
@@ -6007,6 +6164,15 @@ def _apply_cherry_pick(
         git_cherry_pick_abort(config.repo_path)
 
     if best_strategy is None:
+        # An empty pick is the cheap "nothing to do" case.  Without this,
+        # turbo (which skips Phase 0's forward patch-id check) would fall
+        # into force-resolve and a Phase 4b agent loop for an already-applied
+        # fix.  The ancestry check also covers a fix that is already in HEAD's
+        # history but whose pick is empty for another reason.
+        if empty_pick_seen or git_is_ancestor(config.repo_path, commit, "HEAD"):
+            raise PipelineStop(
+                f"{label}: fix is already present on the target (empty cherry-pick)"
+            )
         raise PipelineEscalation(
             f"{label}: unmappable cherry-pick (all strategies failed)"
         )
@@ -6339,6 +6505,338 @@ def _prune_batch_skipped(
             os.remove(target)
 
 
+def _turbo_complete(claude_config: ClaudeConfig, tracker=None) -> Callable[[str], str]:
+    """One direct completion call for a small conflict replacement.
+
+    The per-hunk calls are part of the cherry-pick phase, so their token usage
+    belongs in the tracker.  Without this, turbo cost never appears in the
+    run summary.  A bounded timeout stops one stuck request from inheriting
+    LiteLLM's multi-hour default.
+    """
+
+    from common import llm_client
+
+    profile = claude_config.profile
+
+    def complete(prompt: str) -> str:
+        start = time.monotonic()
+        result = llm_client.completion(
+            model=claude_config.model,
+            messages=[{"role": "user", "content": prompt}],
+            profile=profile,
+            max_tokens=8192,
+            timeout=600,
+        )
+        if tracker is not None:
+            tracker.record_query(
+                "turbo_hunk",
+                start,
+                time.monotonic(),
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                model=result.model or claude_config.model,
+                profile=profile,
+            )
+        return result.text
+
+    return complete
+
+
+def _commit_port_resolution(
+    config: BugFixConfig,
+    label: str,
+    conflict_summary_parts: list[str],
+    base_head: str,
+) -> bool:
+    """Commit the resolved port before any verification runs.
+
+    The turbo resolver stages files but does not commit.  If Phase 4a then runs
+    while the cherry-pick is still open, its recovery commit becomes the port
+    itself and is titled ``fixup``.  Concluding the cherry-pick with the normal
+    ``Port`` commit first keeps the repair commit separate and keeps the
+    candidate patch reviewable.
+    """
+
+    repo = config.repo_path
+    if git_rev_parse(repo, "HEAD") != base_head:
+        return True
+    summary = (
+        "; ".join(conflict_summary_parts) if conflict_summary_parts else "resolved"
+    )
+    git_commit(
+        repo,
+        f"Port {label}\n\n[ Conflict summary: {summary} ]",
+        trailers=_COAUTHOR_TRAILERS,
+    )
+    if git_rev_parse(repo, "HEAD") == base_head:
+        log.warning(
+            "%s: turbo resolution commit did not move HEAD "
+            "(empty resolution or a rejecting commit hook)",
+            label,
+        )
+        return False
+    return True
+
+
+def _try_turbo_resolution(
+    config: BugFixConfig,
+    claude_config: ClaudeConfig,
+    state: PipelineState,
+    tracker,
+    commit: str,
+    label: str,
+    conflict_summary_parts: list[str],
+    base_head: str,
+    *,
+    defer_verify: bool = False,
+) -> bool:
+    """Resolve remaining conflicts with the turbo path, then verify and finalize.
+
+    Returns ``True`` only after the turbo resolution passed the normal build and
+    test check and the existing post-resolution review completed.  A failure in
+    resolution or build/test repair returns ``False`` so the caller can reset
+    and use the established resolver.  Finalization is deliberately outside
+    that fallback: a ``PipelineStop`` or a post-acceptance escalation is the
+    pipeline's decision, not a reason to discard and re-resolve the candidate.
+
+    ``defer_verify`` is the series mode: resolve and commit this pick, but do
+    not run Phase 4a after every intermediate commit.  The final Phase 4
+    build/test (and its one repair pass, if needed) covers the whole series.
+    """
+
+    from auto_bug_fix.turbo.runner import resolve_repository, unmerged_paths
+
+    verify_failures_before = list(state.verify_failures)
+
+    def fallback(
+        reason: str,
+        *,
+        repair_failed: bool = False,
+        exc: BaseException | None = None,
+    ) -> bool:
+        state.turbo_port_commit_sha = ""
+        if defer_verify:
+            state.turbo_series_fallback += 1
+        if repair_failed:
+            # Phase 4a appends failure evidence for its own attempts.  Drop
+            # only that evidence; never wipe entries a caller or earlier phase
+            # put there.
+            state.verify_failures = [
+                entry
+                for entry in state.verify_failures
+                if entry in verify_failures_before
+                or not str(entry.get("phase", "")).startswith("Phase 4a attempt ")
+            ]
+        if tracker and not defer_verify:
+            tracker.record_gate(
+                "turbo_resolution",
+                "fallback_repair" if repair_failed else "fallback",
+            )
+            tracker.record_gate("resolution_mode", "turbo_fallback")
+        detail = f"{type(exc).__name__}: {exc}" if exc is not None else reason
+        state.dossier.add("Turbo fallback", detail, "Phase 2+3a")
+        return False
+
+    turbo_start = time.monotonic()
+    try:
+        turbo_run = resolve_repository(
+            config.repo_path,
+            _turbo_complete(claude_config, tracker),
+            model=claude_config.model,
+            write=True,
+            use_locator=True,
+            use_mechanical=False,
+            stop_on_failure=True,
+            require_all_text=True,
+            guard_manual_edits=False,
+        )
+    except PipelineStop:
+        raise
+    except Exception as exc:  # noqa: BLE001 - explicit fallback is the contract
+        elapsed = time.monotonic() - turbo_start
+        if defer_verify:
+            state.turbo_series_attempts += 1
+            state.turbo_series_seconds += elapsed
+        if tracker and not defer_verify:
+            tracker.record_gate("turbo_seconds", f"{elapsed:.1f}")
+        log.warning("%s: turbo resolution failed: %s", label, exc)
+        return fallback("turbo resolution raised", exc=exc)
+
+    elapsed = time.monotonic() - turbo_start
+    model_calls = sum(
+        1
+        for item in turbo_run.files
+        for provenance in item.provenance
+        if not provenance.endswith(":locator")
+    )
+    if defer_verify:
+        state.turbo_series_attempts += 1
+        state.turbo_series_seconds += elapsed
+        state.turbo_series_model_calls += model_calls
+    if tracker and not defer_verify:
+        tracker.record_gate("turbo_seconds", f"{elapsed:.1f}")
+        tracker.record_gate(
+            "turbo_conflicts",
+            str(sum(item.conflicts for item in turbo_run.files)),
+        )
+        tracker.record_gate(
+            "turbo_resolution",
+            "resolved" if turbo_run.ok else "fallback",
+        )
+        tracker.record_gate(
+            "resolution_mode",
+            "turbo" if turbo_run.ok else "turbo_fallback",
+        )
+        tracker.record_gate("turbo_model_calls", str(model_calls))
+
+    if not turbo_run.ok:
+        detail = "; ".join(
+            f"{item.path}: {item.error or item.status}" for item in turbo_run.files
+        )
+        state.dossier.add(
+            "Turbo resolution",
+            f"fallback: {detail or 'incomplete'}",
+            "Phase 2+3a",
+        )
+        diagnostics = [
+            diagnostic for item in turbo_run.files for diagnostic in item.diagnostics
+        ]
+        if diagnostics:
+            state.dossier.add(
+                "Turbo diagnostics",
+                "\n\n".join(diagnostics),
+                "Phase 2+3a",
+            )
+        return fallback(f"turbo resolution incomplete: {detail or 'incomplete'}")
+
+    state.dossier.add(
+        "Turbo resolution",
+        "\n".join(
+            f"{item.path}: {item.status}"
+            + (f" ({item.mechanical_rung})" if item.mechanical_rung else "")
+            for item in turbo_run.files
+        ),
+        "Phase 2+3a",
+    )
+
+    if unmerged_paths(config.repo_path):
+        return fallback("turbo resolution left unmerged paths")
+
+    conflict_summary_parts.append("Turbo hunk resolution")
+    if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
+        return fallback("could not commit the turbo port before build/test repair")
+    state.turbo_port_commit_sha = git_rev_parse(config.repo_path, "HEAD")
+    if tracker and not defer_verify:
+        tracker.record_gate("turbo_port_commit", "created")
+    if not defer_verify:
+        state.dossier.add(
+            "Turbo port commit",
+            "Committed before build/test repair, so a Phase 4a recovery commit "
+            "is a separate fixup rather than the port itself.",
+            "Phase 2+3a",
+        )
+
+    try:
+        fix_diff = _compute_fix_diff(config, commit)
+    except PipelineStop:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        return fallback("could not compute the fix diff", exc=exc)
+
+    if _has_build_or_test_commands(config) and not defer_verify:
+        # A failing build must improve the turbo candidate, not discard it.
+        # Phase 4a runs the project's build/test commands and lets the
+        # recovery agent adapt the code in place; the frozen-base reset is
+        # reached only if this bounded loop also fails.
+        repair_start = time.monotonic()
+        try:
+            phase_4a_build_recovery(config, claude_config, state, tracker, fix_diff)
+        except PipelineStop:
+            raise
+        except PipelineEscalation as exc:
+            if tracker:
+                tracker.record_gate(
+                    "turbo_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("turbo_repair", "failed")
+            return fallback(
+                f"build/test repair failed: {exc}",
+                repair_failed=True,
+                exc=exc,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if tracker:
+                tracker.record_gate(
+                    "turbo_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("turbo_repair", "failed")
+            return fallback(
+                f"build/test repair raised: {exc}",
+                repair_failed=True,
+                exc=exc,
+            )
+        else:
+            if tracker:
+                tracker.record_gate(
+                    "turbo_repair_seconds",
+                    f"{time.monotonic() - repair_start:.1f}",
+                )
+                tracker.record_gate("turbo_repair", "passed")
+            state.turbo_verified_head = git_rev_parse(config.repo_path, "HEAD")
+            state.turbo_verified_clean = not git_status_porcelain(config.repo_path)
+    elif defer_verify:
+        if tracker:
+            tracker.record_gate("turbo_repair", "deferred")
+    elif tracker:
+        tracker.record_gate("turbo_repair", "skipped")
+
+    context = create_context_str(claude_config, config)
+    _chunk_effort, _chunk_profile = _resolution_effort_override(claude_config, config)
+    claude_config_resolve = _phase_config(
+        claude_config,
+        config,
+        effort=_chunk_effort,
+        profile=_chunk_profile,
+        wall_minutes=config.resolution_wall_minutes,
+        max_iterations=config.resolution_max_iterations,
+        wrapup_at=config.resolution_wrapup_at,
+        idle_turns=config.resolution_idle_turns,
+        wall_optimizations=False,
+    )
+    _finalize_resolution(
+        config,
+        claude_config_resolve,
+        state,
+        tracker,
+        commit,
+        label,
+        conflict_summary_parts,
+        base_head,
+        fix_diff,
+        context,
+    )
+    if defer_verify:
+        state.turbo_series_resolved += 1
+        state.turbo_series_port_commits += 1
+        if tracker:
+            tracker.record_gate("turbo_phase4_reuse", "deferred")
+    else:
+        state.turbo_phase4_reuse = (
+            state.turbo_verified_clean
+            and bool(state.turbo_verified_head)
+            and git_rev_parse(config.repo_path, "HEAD") == state.turbo_verified_head
+            and not git_status_porcelain(config.repo_path)
+        )
+        if tracker:
+            tracker.record_gate(
+                "turbo_phase4_reuse",
+                "yes" if state.turbo_phase4_reuse else "no",
+            )
+    return True
+
+
 def cherry_pick_and_resolve(
     config: BugFixConfig,
     claude_config: ClaudeConfig,
@@ -6348,13 +6846,16 @@ def cherry_pick_and_resolve(
     label: str,
     files_to_skip: list[str] | None = None,
     drop_empty: bool = False,
+    defer_turbo_verify: bool = False,
 ) -> str:
     """Cherry-pick a single commit trying multiple strategies.
 
     Returns 'clean' or 'resolved', or raises when resolution is impossible.
     ``drop_empty`` is for an ordered commit series: an upstream commit that
     only touches files absent from the older target becomes empty and must
-    be dropped rather than aborting the whole series.
+    be dropped rather than aborting the whole series.  ``defer_turbo_verify``
+    keeps turbo as the per-commit resolver but defers build/test and Phase 4a
+    to the final Phase 4, as series mode requires.
     """
     skip_set = set(files_to_skip or [])
     outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
@@ -6366,6 +6867,43 @@ def cherry_pick_and_resolve(
     uu_files = _resolve_conflicts_mechanically(
         config, state, tracker, commit, label, uu_files, conflict_summary_parts
     )
+
+    if uu_files and config.turbo:
+        turbo_untracked_before = set(_untracked_paths(config.repo_path))
+        if _try_turbo_resolution(
+            config,
+            claude_config,
+            state,
+            tracker,
+            commit,
+            label,
+            conflict_summary_parts,
+            base_head,
+            defer_verify=defer_turbo_verify,
+        ):
+            return "resolved"
+        log.warning(
+            "%s: turbo resolution did not verify — falling back to the "
+            "established resolver",
+            label,
+        )
+        git_cherry_pick_abort(config.repo_path)
+        git_reset_hard(config.repo_path, base_head)
+        _clean_new_untracked_paths(config, turbo_untracked_before)
+        _clean_untracked_fix_paths(config, commit)
+        outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
+            config, state, commit, label, skip_set, drop_empty=drop_empty
+        )
+        if outcome != "conflicts":
+            if tracker:
+                tracker.record_gate(
+                    "resolution_mode",
+                    "mechanical" if outcome == "resolved" else "clean",
+                )
+            return outcome
+        uu_files = _resolve_conflicts_mechanically(
+            config, state, tracker, commit, label, uu_files, conflict_summary_parts
+        )
 
     if uu_files and config.fused_resolution:
         fused_result = _run_fused_resolution(
@@ -6396,6 +6934,11 @@ def cherry_pick_and_resolve(
             config, state, commit, label, skip_set, drop_empty=drop_empty
         )
         if outcome != "conflicts":
+            if tracker:
+                tracker.record_gate(
+                    "resolution_mode",
+                    "mechanical" if outcome == "resolved" else "clean",
+                )
             return outcome
         uu_files = _resolve_conflicts_mechanically(
             config, state, tracker, commit, label, uu_files, conflict_summary_parts
@@ -6424,6 +6967,8 @@ def cherry_pick_and_resolve(
     )
 
     if not uu_files:
+        if tracker:
+            tracker.record_gate("resolution_mode", "mechanical")
         return _finalize_resolution(
             config,
             claude_config_resolve,
@@ -6436,6 +6981,12 @@ def cherry_pick_and_resolve(
             fix_diff,
             context,
         )
+
+    if tracker:
+        # The established per-chunk resolver is now responsible for the
+        # candidate.  Do not leave the fallback mode crediting turbo for
+        # a tree it did not produce.
+        tracker.record_gate("resolution_mode", "per_chunk")
 
     followup_note = ""
     if state.followup_fixes and _is_followup_target(config.repo_path, commit, state):
@@ -6879,6 +7430,24 @@ def _is_followup_target(repo_path: str, commit: str, state: PipelineState) -> bo
         return False
 
 
+def _repair_touched_paths(repo: str, base_head: str) -> set[str]:
+    """Paths changed by commits after the first port commit.
+
+    The turbo path commits the port first, then lets Phase 4a add repair
+    fixups.  The deterministic formatting passes must not rewrite those files:
+    a snap-back to source bytes can undo the exact target-API adaptation the
+    repair just made.
+    """
+
+    commits = _git_lines(repo, "rev-list", "--reverse", f"{base_head}..HEAD")
+    if len(commits) < 2:
+        return set()
+    paths: set[str] = set()
+    for sha in commits[1:]:
+        paths.update(_git_lines(repo, "diff", "--name-only", f"{sha}^", sha))
+    return paths
+
+
 def _finalize_resolution(
     config: BugFixConfig,
     claude_config_resolve: ClaudeConfig,
@@ -6903,23 +7472,15 @@ def _finalize_resolution(
     repo = config.repo_path
 
     # The resolution agent is instructed to commit; conclude the cherry-pick
-    # ourselves if it didn't.
-    if git_rev_parse(repo, "HEAD") == base_head:
-        summary = (
-            "; ".join(conflict_summary_parts) if conflict_summary_parts else "resolved"
+    # ourselves if it didn't.  The turbo path has already done this before
+    # its build/test repair, so this is normally a no-op there.
+    if not _commit_port_resolution(config, label, conflict_summary_parts, base_head):
+        # Empty resolution or a rejecting commit hook — never amend or
+        # post-process base_head itself.
+        log.warning(
+            "%s: resolution commit did not move HEAD — skipping post-passes", label
         )
-        git_commit(
-            repo,
-            f"Port {label}\n\n[ Conflict summary: {summary} ]",
-            trailers=_COAUTHOR_TRAILERS,
-        )
-        if git_rev_parse(repo, "HEAD") == base_head:
-            # Empty resolution or a rejecting commit hook — never amend or
-            # post-process base_head itself.
-            log.warning(
-                "%s: resolution commit did not move HEAD — skipping post-passes", label
-            )
-            return "resolved"
+        return "resolved"
 
     # The resolution agent commits for itself, so the staging guard never ran
     # over what it committed. Take build output back out before anything
@@ -6951,6 +7512,18 @@ def _finalize_resolution(
 
     changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
     packaging_only = _packaging_only(changed_files)
+    repair_paths = (
+        _repair_touched_paths(repo, base_head)
+        if config.turbo and state.turbo_port_commit_sha
+        else set()
+    )
+    if repair_paths and state.dossier:
+        state.dossier.add(
+            "Post-passes protected build/test repair",
+            "Skipped deterministic rewrites for files changed by Phase 4a: "
+            + ", ".join(sorted(repair_paths)),
+            "Phase 3a post-pass",
+        )
     if packaging_only:
         log.info(
             "Evidence checks: source is delivered via packaging carriers; "
@@ -7001,6 +7574,8 @@ def _finalize_resolution(
             }
             advisory_subs = {o: n for o, n in mined.items() if o not in guarded}
             for f in changed_files:
+                if f in repair_paths:
+                    continue
                 abs_path = os.path.join(repo, f)
                 if not guarded or not os.path.isfile(abs_path):
                     continue
@@ -7037,6 +7612,9 @@ def _finalize_resolution(
             restorations = find_pure_rename_restorations(
                 repo, base_head, commit, port_diff
             )
+            restorations = {
+                f: items for f, items in restorations.items() if f not in repair_paths
+            }
             for f, items in restorations.items():
                 abs_path = os.path.join(repo, f)
                 if not os.path.isfile(abs_path):
@@ -7079,7 +7657,12 @@ def _finalize_resolution(
 
     if config.snapback and not packaging_only:
         try:
-            snap_counts = snap_back_files(repo, changed_files, base_head, commit)
+            snap_counts = snap_back_files(
+                repo,
+                [f for f in changed_files if f not in repair_paths],
+                base_head,
+                commit,
+            )
             if snap_counts:
                 log.info(
                     "Snap-back: restored source bytes in %d files (%d lines)",
@@ -7099,7 +7682,22 @@ def _finalize_resolution(
 
     if git_diff_name_only(repo):
         subprocess.run(["git", "add", "-u"], cwd=repo, capture_output=True)
-        git_amend(repo)
+        if repair_paths:
+            # HEAD is the Phase 4a fixup.  Amending it would fold formatting
+            # rewrites of port-only files into the repair commit; keep them in
+            # a separate, clearly labelled fixup instead.
+            head_before_post_passes = git_rev_parse(repo, "HEAD")
+            git_commit(
+                repo,
+                f"fixup: post-resolution rewrites for {config.issue_id}",
+                trailers=_COAUTHOR_TRAILERS,
+            )
+            if git_rev_parse(repo, "HEAD") == head_before_post_passes:
+                raise PipelineEscalation(
+                    "post-resolution rewrites could not be committed"
+                )
+        else:
+            git_amend(repo)
         changed_files = git_diff_name_only_range(repo, base_head, "HEAD")
         packaging_only = _packaging_only(changed_files)
 
@@ -7628,6 +8226,21 @@ def _has_build_or_test_commands(config: BugFixConfig) -> bool:
     """True when build/test can independently verify a resolved tree."""
     return bool(
         (config.build_command or "").strip() or (config.test_command or "").strip()
+    )
+
+
+def _phase_4_can_reuse(config: BugFixConfig, state: PipelineState) -> bool:
+    """True when Phase 4a verified this exact tree and no lint remains.
+
+    The turbo path's Phase 4a runs build and tests; reusing that result avoids
+    paying for the same commands twice.  Lint is not part of Phase 4a, so a
+    configured lint command forces a fresh Phase 4.
+    """
+
+    return bool(
+        state.turbo_phase4_reuse
+        and not config.lint_command
+        and not state.triage_assessment.get("lint_commands")
     )
 
 
@@ -9466,298 +10079,332 @@ def _run_pipeline_phases(
             ingest_lines.append(f"Trailer: {trailer_match[0]}")
         state.dossier.add("Patch ingest", "\n".join(ingest_lines), "Phase -1 — Ingest")
 
-    with tracker.phase("Phase 0 — Triage"):
-        triage_gates = phase_0_triage(config, claude_config, state)
-        state.dossier.add("Triage result", str(triage_gates), "Phase 0")
-        tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
-        tracker.record_gate("ancestry", triage_gates["ancestry"])
-
-        if config.evidence_checks:
-            try:
-                # With source == target (fix commit passed separately, e.g.
-                # unrelated-history setups) the scan would walk the target's
-                # entire history for upstream follow-ups — wrong corpus.
-                followup_ref = config.fix_upstream_ref or config.source_fix_commit
-                if git_rev_parse(
-                    config.repo_path, config.source_branch
-                ) != git_rev_parse(config.repo_path, config.target_branch):
-                    state.followup_fixes = scan_followup_fixes(
-                        config.repo_path, followup_ref, config.source_branch
-                    )
-                if state.followup_fixes:
-                    state.followup_fixes_commit = git_rev_parse(
-                        config.repo_path, config.source_fix_commit
-                    )
-            except Exception as e:
-                log.warning("Follow-up fix scan failed: %s", e)
-            if state.followup_fixes:
-                log.info(
-                    "Upstream has %d follow-up fixes to the ported commit",
-                    len(state.followup_fixes),
-                )
-                state.dossier.add(
-                    "Upstream follow-up fixes to the ported commit",
-                    "\n".join(state.followup_fixes),
-                    "Phase 0 — git log --grep 'Fixes:'",
-                )
-                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
-
-    with tracker.phase("Phase 0.5 — Semantic triage"):
-        assessment: dict = {}
-        fused_pre_red_ok = False
-        if config.fused_pre_red and config.source_fix_commits:
+    assessment: dict = {}
+    fused_pre_red_ok = False
+    turbo_series = config.turbo and bool(config.source_fix_commits)
+    if config.turbo:
+        if turbo_series:
             log.info(
-                "Phase 0.5: fused pre-RED session skipped in commit-series mode — "
-                "the series needs its own triage and per-cluster planning"
+                "turbo: series mode — per-commit resolution; "
+                "Phase 4 build/test deferred until the series is complete"
             )
-            tracker.record_gate("pre_red_mode", "series_legacy")
-        if config.fused_pre_red and not config.source_fix_commits:
-            assessment = (
-                _run_fused_pre_red_phase(config, claude_config, state, tracker) or {}
+            state.dossier.add(
+                "Turbo series mode",
+                "Phase 0.5/cluster/skip/drop policy kept; turbo resolves each "
+                "commit; build/test and Phase 4a run once after the series.",
+                "Phase 0",
             )
-            fused_pre_red_ok = bool(assessment)
-            if not fused_pre_red_ok:
-                log.warning(
-                    "Fused pre-RED session failed — falling back to separate "
-                    "Phase 0.5/0.5b/0.5c"
-                )
-                tracker.record_gate("pre_red_mode", "fused_fallback")
-        if not assessment:
-            deterministic = (
-                _series_triage_assessment(config, state)
-                if config.source_fix_commits
-                else {}
+        else:
+            log.info(
+                "turbo: skipping Phase 0 through Phase 1.5; starting at cherry-pick"
             )
-            assessment = phase_0_5_semantic_triage(
-                config, claude_config, state, tracker
+            state.dossier.add(
+                "Turbo mode",
+                "Phase 0 through Phase 1.5 skipped; starting at the cherry-pick. "
+                "The operator allowlist is applied directly, and an empty/already-"
+                "applied cherry-pick stops instead of entering force-resolve.",
+                "Phase 0",
             )
-            if deterministic:
-                assessment = _merge_series_assessment(deterministic, assessment)
-                state.triage_assessment = assessment
-                state.priority_files = (
-                    assessment.get("priority_files") or state.allowed_modules
-                )
-                _ensure_series_clusters(config, claude_config, state, tracker)
-        state.dossier.add(
-            "Semantic triage",
-            json.dumps(assessment, indent=2) if assessment else "no assessment",
-            "Phase 0.5",
-        )
-        tracker.record_gate(
-            "difficulty", assessment.get("estimated_difficulty", "unknown")
-        )
-        tracker.record_gate(
-            "recommendation", assessment.get("recommendation", "unknown")
-        )
-        tracker.record_gate("triage_effort", config.triage_effort or "inherit")
-        tracker.record_gate("run_effort", claude_config.effort or "unset")
-        triage_dest: str | None = None
-        if assessment:
-            triage_dest = os.path.join(tracker.output_dir, "semantic_triage.json")
-            with open(triage_dest, "w") as f:
-                json.dump(assessment, f, indent=2)
+        if config.allowed_modules is not None:
+            state.allowed_modules = list(config.allowed_modules)
+            state.dossier.add(
+                "Operator allowlist",
+                "\n".join(state.allowed_modules) or "(empty)",
+                "Turbo mode",
+            )
+        if not turbo_series:
+            # Phase 0 is skipped in single-commit turbo; keep the one cheap
+            # git-log scan whose output feeds evidence and fallback prompts.
+            _scan_followup_fixes(config, state, tracker)
+    if not config.turbo or turbo_series:
+        with tracker.phase("Phase 0 — Triage"):
+            triage_gates = phase_0_triage(config, claude_config, state)
+            state.dossier.add("Triage result", str(triage_gates), "Phase 0")
+            tracker.record_gate("forward_patch_id", triage_gates["forward_patch_id"])
+            tracker.record_gate("ancestry", triage_gates["ancestry"])
 
-        if config.evidence_checks:
-            prereqs = state.triage_assessment.get("prerequisites", [])
-            if prereqs:
-                try:
-                    corrections = validate_triage_prerequisites(
-                        config.repo_path, config.target_branch, prereqs
-                    )
-                except Exception as e:
-                    log.warning("Triage prerequisite validation failed: %s", e)
-                    corrections = []
-                for corr in corrections:
+            _scan_followup_fixes(config, state, tracker)
+
+        with tracker.phase("Phase 0.5 — Semantic triage"):
+            assessment: dict = {}
+            fused_pre_red_ok = False
+            if config.fused_pre_red and config.source_fix_commits:
+                log.info(
+                    "Phase 0.5: fused pre-RED session skipped in commit-series mode — "
+                    "the series needs its own triage and per-cluster planning"
+                )
+                tracker.record_gate("pre_red_mode", "series_legacy")
+            if config.fused_pre_red and not config.source_fix_commits:
+                assessment = (
+                    _run_fused_pre_red_phase(config, claude_config, state, tracker)
+                    or {}
+                )
+                fused_pre_red_ok = bool(assessment)
+                if not fused_pre_red_ok:
                     log.warning(
-                        "Triage correction: %s — %s", corr.symbol, corr.correction
+                        "Fused pre-RED session failed — falling back to separate "
+                        "Phase 0.5/0.5b/0.5c"
                     )
-                    for p in prereqs:
-                        if p.get("symbol") == corr.symbol:
-                            p["corrected"] = True
-                            p["original_reason"] = corr.original_reason
-                            p["reason"] = corr.correction
-                    state.dossier.add(
-                        f"Triage correction: {corr.symbol}",
-                        f"Original: {corr.original_reason}\n"
-                        f"Correction: {corr.correction}",
-                        "Phase 0.5.1 — deterministic prerequisite validation",
+                    tracker.record_gate("pre_red_mode", "fused_fallback")
+            if not assessment:
+                deterministic = (
+                    _series_triage_assessment(config, state)
+                    if config.source_fix_commits
+                    else {}
+                )
+                assessment = phase_0_5_semantic_triage(
+                    config, claude_config, state, tracker
+                )
+                if deterministic:
+                    assessment = _merge_series_assessment(deterministic, assessment)
+                    state.triage_assessment = assessment
+                    state.priority_files = (
+                        assessment.get("priority_files") or state.allowed_modules
                     )
-                if corrections:
-                    tracker.record_gate("triage_corrections", str(len(corrections)))
-                    if assessment and triage_dest is not None:
-                        with open(triage_dest, "w") as f:
-                            json.dump(assessment, f, indent=2)
+                    _ensure_series_clusters(config, claude_config, state, tracker)
+            state.dossier.add(
+                "Semantic triage",
+                json.dumps(assessment, indent=2) if assessment else "no assessment",
+                "Phase 0.5",
+            )
+            tracker.record_gate(
+                "difficulty", assessment.get("estimated_difficulty", "unknown")
+            )
+            tracker.record_gate(
+                "recommendation", assessment.get("recommendation", "unknown")
+            )
+            tracker.record_gate("triage_effort", config.triage_effort or "inherit")
+            tracker.record_gate("run_effort", claude_config.effort or "unset")
+            triage_dest: str | None = None
+            if assessment:
+                triage_dest = os.path.join(tracker.output_dir, "semantic_triage.json")
+                with open(triage_dest, "w") as f:
+                    json.dump(assessment, f, indent=2)
+
+            if config.evidence_checks:
+                prereqs = state.triage_assessment.get("prerequisites", [])
+                if prereqs:
+                    try:
+                        corrections = validate_triage_prerequisites(
+                            config.repo_path, config.target_branch, prereqs
+                        )
+                    except Exception as e:
+                        log.warning("Triage prerequisite validation failed: %s", e)
+                        corrections = []
+                    for corr in corrections:
+                        log.warning(
+                            "Triage correction: %s — %s", corr.symbol, corr.correction
+                        )
+                        for p in prereqs:
+                            if p.get("symbol") == corr.symbol:
+                                p["corrected"] = True
+                                p["original_reason"] = corr.original_reason
+                                p["reason"] = corr.correction
+                        state.dossier.add(
+                            f"Triage correction: {corr.symbol}",
+                            f"Original: {corr.original_reason}\n"
+                            f"Correction: {corr.correction}",
+                            "Phase 0.5.1 — deterministic prerequisite validation",
+                        )
+                    if corrections:
+                        tracker.record_gate("triage_corrections", str(len(corrections)))
+                        if assessment and triage_dest is not None:
+                            with open(triage_dest, "w") as f:
+                                json.dump(assessment, f, indent=2)
 
     cherry_pick_succeeded = False
     try:
-        prereqs = state.triage_assessment.get("prerequisites", [])
-        portable_prereqs = [
-            p for p in prereqs if p.get("portable", False) and p.get("introduced_by")
-        ]
-        if portable_prereqs and not fused_pre_red_ok and not config.source_fix_commits:
-            with tracker.phase("Phase 0.5b — Prerequisite chain"):
-                ported = port_prerequisite_chain(config, claude_config, state, tracker)
+        if not config.turbo or turbo_series:
+            prereqs = state.triage_assessment.get("prerequisites", [])
+            portable_prereqs = [
+                p
+                for p in prereqs
+                if p.get("portable", False) and p.get("introduced_by")
+            ]
+            if (
+                portable_prereqs
+                and not fused_pre_red_ok
+                and not config.source_fix_commits
+            ):
+                with tracker.phase("Phase 0.5b — Prerequisite chain"):
+                    ported = port_prerequisite_chain(
+                        config, claude_config, state, tracker
+                    )
+                    state.dossier.add(
+                        "Prerequisites ported",
+                        json.dumps(ported, indent=2) if ported else "none",
+                        "Phase 0.5b",
+                    )
+                    tracker.record_gate("prerequisites_ported", str(len(ported)))
+            elif portable_prereqs and config.source_fix_commits:
+                # Series mode ports the ordered upstream commits exactly as the
+                # source branch presents them. Porting triage-inferred
+                # prerequisites first would change that order and can pull in a
+                # large feature the series does not need on its own (e.g. the
+                # billion-laughs accounting on expat 2.2.5).
+                log.info(
+                    "Phase 0.5b: skipping prerequisite chain in commit-series mode "
+                    "(%d portable prerequisite(s) not ported)",
+                    len(portable_prereqs),
+                )
                 state.dossier.add(
-                    "Prerequisites ported",
-                    json.dumps(ported, indent=2) if ported else "none",
+                    "Prerequisites skipped (commit-series mode)",
+                    "\n".join(
+                        f"{p.get('symbol', 'unknown')}: {p.get('introduced_by', '')}"
+                        for p in portable_prereqs
+                    ),
                     "Phase 0.5b",
                 )
-                tracker.record_gate("prerequisites_ported", str(len(ported)))
-        elif portable_prereqs and config.source_fix_commits:
-            # Series mode ports the ordered upstream commits exactly as the
-            # source branch presents them. Porting triage-inferred
-            # prerequisites first would change that order and can pull in a
-            # large feature the series does not need on its own (e.g. the
-            # billion-laughs accounting on expat 2.2.5).
-            log.info(
-                "Phase 0.5b: skipping prerequisite chain in commit-series mode "
-                "(%d portable prerequisite(s) not ported)",
-                len(portable_prereqs),
-            )
-            state.dossier.add(
-                "Prerequisites skipped (commit-series mode)",
-                "\n".join(
-                    f"{p.get('symbol', 'unknown')}: {p.get('introduced_by', '')}"
-                    for p in portable_prereqs
-                ),
-                "Phase 0.5b",
-            )
-            tracker.record_gate("prerequisites_ported", "0 (series mode)")
+                tracker.record_gate("prerequisites_ported", "0 (series mode)")
 
-        test_files_in_commit = _planned_test_files(state)
-        if test_files_in_commit and not fused_pre_red_ok:
-            with tracker.phase("Phase 0.5c — Test port"):
-                head_before_test_port = git_rev_parse(config.repo_path, "HEAD")
-                # The test-port agent may commit for itself; the boundary
-                # below only covers what it left in the worktree.
-                with _agent_commit_guard(
-                    config, state, "Phase 0.5c", head_before_test_port
-                ):
-                    ported_tests = phase_0_5c_test_port(
+            test_files_in_commit = _planned_test_files(state)
+            if test_files_in_commit and not fused_pre_red_ok:
+                with tracker.phase("Phase 0.5c — Test port"):
+                    head_before_test_port = git_rev_parse(config.repo_path, "HEAD")
+                    # The test-port agent may commit for itself; the boundary
+                    # below only covers what it left in the worktree.
+                    with _agent_commit_guard(
+                        config, state, "Phase 0.5c", head_before_test_port
+                    ):
+                        ported_tests = phase_0_5c_test_port(
+                            config,
+                            claude_config,
+                            state,
+                            tracker,
+                            test_files=test_files_in_commit,
+                        )
+                    state.dossier.add(
+                        "Test port",
+                        "\n".join(ported_tests) if ported_tests else "no tests ported",
+                        "Phase 0.5c",
+                    )
+                    tracker.record_gate("test_files_ported", str(len(ported_tests)))
+                    if ported_tests:
+                        _stage_or_escalate(config, state, "Phase 0.5c (test port)")
+                        git_commit(
+                            config.repo_path,
+                            f"Port test files for {config.issue_id} (Phase 0.5c)\n\nPorted before fix to enable RED/GREEN checking",
+                        )
+
+            if not config.turbo:
+                with tracker.phase("Phase 1 — Baseline + RED"):
+                    phase_1_baseline_and_red(
                         config,
                         claude_config,
                         state,
-                        tracker,
-                        test_files=test_files_in_commit,
-                    )
-                state.dossier.add(
-                    "Test port",
-                    "\n".join(ported_tests) if ported_tests else "no tests ported",
-                    "Phase 0.5c",
-                )
-                tracker.record_gate("test_files_ported", str(len(ported_tests)))
-                if ported_tests:
-                    _stage_or_escalate(config, state, "Phase 0.5c (test port)")
-                    git_commit(
-                        config.repo_path,
-                        f"Port test files for {config.issue_id} (Phase 0.5c)\n\nPorted before fix to enable RED/GREEN checking",
+                        skip_tests=bool(config.source_fix_commits),
                     )
 
-        with tracker.phase("Phase 1 — Baseline + RED"):
-            phase_1_baseline_and_red(
-                config,
-                claude_config,
-                state,
-                skip_tests=bool(config.source_fix_commits),
-            )
-
-            baseline_summary = f"Build: {'PASSED' if state.baseline_build_exit == 0 else 'FAILED (exit ' + str(state.baseline_build_exit) + ')'}"
-            if config.source_fix_commits:
-                baseline_summary += (
-                    f"\nTest ({config.test_command}): skipped (commit-series mode; "
-                    "runs after the final commit)"
-                )
-            else:
-                baseline_summary += f"\nTest ({config.test_command}): {'PASSED' if not state.baseline else str(len(state.baseline)) + ' pre-existing failures'}"
-            for entry in state.baseline_verification:
-                status = (
-                    "PASSED"
-                    if entry["exit_code"] == 0
-                    else f"FAILED (exit {entry['exit_code']}, pre-existing)"
-                )
-                baseline_summary += f"\n{entry['cmd']}: {status}"
-            state.dossier.add(
-                "Baseline (clean target branch)", baseline_summary, "Phase 1"
-            )
-
-        if state.red_passed_output:
-            with tracker.phase("Phase 1.5 — RED triage"):
-                triage_result = phase_1_5_red_triage(
-                    config, claude_config, state, tracker
-                )
-                verdict = triage_result.get("verdict", "inconclusive").strip().lower()
-                tracker.record_gate("red_triage_verdict", verdict)
-                state.dossier.add(
-                    "RED triage",
-                    f"Verdict: {verdict}\n{triage_result.get('reasoning', 'no reasoning')}",
-                    "Phase 1.5",
-                )
-
-                if verdict == "not_vulnerable":
-                    raise PipelineStop(
-                        f"RED triage: target branch is not vulnerable — {triage_result.get('reasoning', '')[:200]}"
-                    )
-
-                if verdict == "mitigated":
-                    log.info(
-                        "RED triage: root cause present but mitigated — porting fix for defense-in-depth"
-                    )
-                    state.red_passed_output = ""
-
-                elif verdict == "vulnerable":
-                    replacement = triage_result.get("replacement_test_file")
-                    if replacement and os.path.exists(replacement):
-                        log.info(
-                            "RED triage produced replacement test — rerunning RED check"
+                    baseline_summary = f"Build: {'PASSED' if state.baseline_build_exit == 0 else 'FAILED (exit ' + str(state.baseline_build_exit) + ')'}"
+                    if config.source_fix_commits:
+                        baseline_summary += (
+                            f"\nTest ({config.test_command}): skipped (commit-series mode; "
+                            "runs after the final commit)"
                         )
-                        _stage_or_escalate(
-                            config, state, "Phase 1.5 (replacement test)"
-                        )
-                        git_commit(
-                            config.repo_path,
-                            f"RED triage replacement test for {config.issue_id} (Phase 1.5)",
-                        )
-                        # Baseline for the rerun's own side effects: the
-                        # replacement test is committed above, so anything the
-                        # rerun dirties is verification dirt, not agent work.
-                        rerun_baseline = _worktree_snapshot(config)
-                        with _discarding_verification_dirt(
-                            config, rerun_baseline, state, "Phase 1.5 RED re-run"
-                        ):
-                            rerun_exit, rerun_output = capture_output(
-                                [config.test_command],
-                                config.build_dir,
-                                timeout=config.command_timeout,
-                            )
-                        if rerun_exit != 0:
-                            log.info(
-                                "RED triage replacement test confirms vulnerability (exit %d) — continuing",
-                                rerun_exit,
-                            )
-                            state.baseline = parse_test_failures(rerun_output, "")
-                            state.red_passed_output = ""
-                        else:
-                            log.warning(
-                                "RED triage replacement test also passes — escalating to Phase 4b"
-                            )
-                            raise PipelineEscalation(
-                                "RED triage: replacement test also passes on unmodified code"
-                            )
                     else:
-                        log.warning(
-                            "RED triage says vulnerable but no valid replacement test — escalating"
+                        baseline_summary += f"\nTest ({config.test_command}): {'PASSED' if not state.baseline else str(len(state.baseline)) + ' pre-existing failures'}"
+                    for entry in state.baseline_verification:
+                        status = (
+                            "PASSED"
+                            if entry["exit_code"] == 0
+                            else f"FAILED (exit {entry['exit_code']}, pre-existing)"
                         )
-                        raise PipelineEscalation(
-                            "RED triage: vulnerable verdict but no replacement test produced"
-                        )
-                else:
-                    raise PipelineEscalation(
-                        "RED triage inconclusive — escalating to Phase 4b"
+                        baseline_summary += f"\n{entry['cmd']}: {status}"
+                    state.dossier.add(
+                        "Baseline (clean target branch)", baseline_summary, "Phase 1"
                     )
 
-        _pre_cherry_pick_cleanup(config, state)
+                if state.red_passed_output:
+                    with tracker.phase("Phase 1.5 — RED triage"):
+                        triage_result = phase_1_5_red_triage(
+                            config, claude_config, state, tracker
+                        )
+                        verdict = (
+                            triage_result.get("verdict", "inconclusive").strip().lower()
+                        )
+                        tracker.record_gate("red_triage_verdict", verdict)
+                        state.dossier.add(
+                            "RED triage",
+                            f"Verdict: {verdict}\n{triage_result.get('reasoning', 'no reasoning')}",
+                            "Phase 1.5",
+                        )
+
+                        if verdict == "not_vulnerable":
+                            raise PipelineStop(
+                                f"RED triage: target branch is not vulnerable — {triage_result.get('reasoning', '')[:200]}"
+                            )
+
+                        if verdict == "mitigated":
+                            log.info(
+                                "RED triage: root cause present but mitigated — porting fix for defense-in-depth"
+                            )
+                            state.red_passed_output = ""
+
+                        elif verdict == "vulnerable":
+                            replacement = triage_result.get("replacement_test_file")
+                            if replacement and os.path.exists(replacement):
+                                log.info(
+                                    "RED triage produced replacement test — rerunning RED check"
+                                )
+                                _stage_or_escalate(
+                                    config, state, "Phase 1.5 (replacement test)"
+                                )
+                                git_commit(
+                                    config.repo_path,
+                                    f"RED triage replacement test for {config.issue_id} (Phase 1.5)",
+                                )
+                                # Baseline for the rerun's own side effects: the
+                                # replacement test is committed above, so anything the
+                                # rerun dirties is verification dirt, not agent work.
+                                rerun_baseline = _worktree_snapshot(config)
+                                with _discarding_verification_dirt(
+                                    config,
+                                    rerun_baseline,
+                                    state,
+                                    "Phase 1.5 RED re-run",
+                                ):
+                                    rerun_exit, rerun_output = capture_output(
+                                        [config.test_command],
+                                        config.build_dir,
+                                        timeout=config.command_timeout,
+                                    )
+                                if rerun_exit != 0:
+                                    log.info(
+                                        "RED triage replacement test confirms vulnerability (exit %d) — continuing",
+                                        rerun_exit,
+                                    )
+                                    state.baseline = parse_test_failures(
+                                        rerun_output, ""
+                                    )
+                                    state.red_passed_output = ""
+                                else:
+                                    log.warning(
+                                        "RED triage replacement test also passes — escalating to Phase 4b"
+                                    )
+                                    raise PipelineEscalation(
+                                        "RED triage: replacement test also passes on unmodified code"
+                                    )
+                            else:
+                                log.warning(
+                                    "RED triage says vulnerable but no valid replacement test — escalating"
+                                )
+                                raise PipelineEscalation(
+                                    "RED triage: vulnerable verdict but no replacement test produced"
+                                )
+                        else:
+                            raise PipelineEscalation(
+                                "RED triage inconclusive — escalating to Phase 4b"
+                            )
+
+            _pre_cherry_pick_cleanup(config, state)
 
         with tracker.phase("Phase 2+3a — Cherry-pick and resolve"):
+            if config.turbo:
+                tracker.record_gate("turbo", "on")
+            if turbo_series:
+                tracker.record_gate("turbo_series", "on")
+            if state.followup_fixes:
+                tracker.record_gate("followup_fixes", str(len(state.followup_fixes)))
             files_to_skip = state.triage_assessment.get("files_to_skip", [])
             fix_commits = config.source_fix_commits or [config.source_fix_commit]
             cp_results: list[str] = []
@@ -9774,12 +10421,23 @@ def _run_pipeline_phases(
                         # verbatim, so the plan travels with it.
                         state.triage_assessment["cluster_plan"] = plan
                     state.current_cluster = cluster.id
-                    batches = (
-                        batch_groups(cluster, max_commits=config.cluster_max_commits)
-                        if config.batch_conflicting_commits
-                        and cluster.predicted_conflicts
-                        else [[commit] for commit in cluster.commits]
-                    )
+                    if config.turbo:
+                        # Turbo's unit is one cherry-pick with one fix diff.
+                        # Series mode therefore applies one commit at a time
+                        # and lets the cluster policy decide grouping only for
+                        # the established resolver.
+                        batches = [[commit] for commit in cluster.commits]
+                        if config.batch_conflicting_commits:
+                            tracker.record_gate("turbo_series_batches", "disabled")
+                    else:
+                        batches = (
+                            batch_groups(
+                                cluster, max_commits=config.cluster_max_commits
+                            )
+                            if config.batch_conflicting_commits
+                            and cluster.predicted_conflicts
+                            else [[commit] for commit in cluster.commits]
+                        )
                     for position, batch in enumerate(batches, start=1):
                         seen += len(batch)
                         if len(batch) == 1:
@@ -9798,6 +10456,7 @@ def _run_pipeline_phases(
                                     label=label,
                                     files_to_skip=files_to_skip,
                                     drop_empty=total > 1,
+                                    defer_turbo_verify=turbo_series,
                                 )
                             )
                         else:
@@ -9881,9 +10540,33 @@ def _run_pipeline_phases(
                             label=label,
                             files_to_skip=files_to_skip,
                             drop_empty=len(fix_commits) > 1,
+                            defer_turbo_verify=turbo_series,
                         )
                     )
                     _restore_protected_refs(config, state)
+            if turbo_series:
+                tracker.record_gate(
+                    "turbo_series_attempts", str(state.turbo_series_attempts)
+                )
+                tracker.record_gate(
+                    "turbo_series_resolved", str(state.turbo_series_resolved)
+                )
+                tracker.record_gate(
+                    "turbo_series_fallback", str(state.turbo_series_fallback)
+                )
+                tracker.record_gate(
+                    "turbo_series_model_calls",
+                    str(state.turbo_series_model_calls),
+                )
+                tracker.record_gate(
+                    "turbo_series_seconds", f"{state.turbo_series_seconds:.1f}"
+                )
+                tracker.record_gate(
+                    "turbo_series_port_commits",
+                    str(state.turbo_series_port_commits),
+                )
+                tracker.record_gate("resolution_mode", "turbo_series")
+
             cp_result = (
                 "clean"
                 if all(result == "clean" for result in cp_results)
@@ -9975,8 +10658,19 @@ def _run_pipeline_phases(
 
     try:
         with tracker.phase("Phase 4 — Verify"):
-            phase_4_verify(config, state)
-            _record_verify_gate(config, state, tracker)
+            if _phase_4_can_reuse(config, state):
+                _record_allowlist_advisories(config, state)
+                _record_verify_gate(config, state, tracker)
+                state.dossier.add(
+                    "Verification reused",
+                    "Phase 4a build and tests passed on this exact tree; "
+                    "finalization did not change it, so Phase 4 did not rerun "
+                    "the same commands.",
+                    "Phase 4",
+                )
+            else:
+                phase_4_verify(config, state)
+                _record_verify_gate(config, state, tracker)
     except PipelineEscalation:
         try:
             with tracker.phase("Phase 4a — Build error recovery"):

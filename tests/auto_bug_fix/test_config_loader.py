@@ -259,6 +259,27 @@ def test_triage_effort_rejects_non_string_value():
         parse_bug_fix_config(_triage_cfg({"triage_effort": True}))
 
 
+def test_turbo_advanced_flag_defaults_off():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg())
+    assert not parsed.turbo
+
+
+def test_turbo_advanced_flag_parses_true():
+    parsed, _, _ = parse_bug_fix_config(_triage_cfg({"turbo": True}))
+    assert parsed.turbo
+
+
+def test_turbo_allows_commit_series_mode():
+    parsed, _, _ = parse_bug_fix_config(
+        _triage_cfg(
+            {"turbo": True},
+            fix={"commit": "merge123", "commits": ["abc123", "def456"]},
+        )
+    )
+    assert parsed.turbo
+    assert parsed.source_fix_commits == ["abc123", "def456"]
+
+
 def test_triage_effort_rejects_blank_value():
     with pytest.raises(ConfigError, match="triage_effort"):
         parse_bug_fix_config(_triage_cfg({"triage_effort": "   "}))

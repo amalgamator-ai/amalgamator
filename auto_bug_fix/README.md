@@ -59,6 +59,77 @@ generated headers, lock files and build output. Documentation, CI config, fuzz
 harnesses, tests and generator scripts are ported with the fix, in single-commit
 and series mode alike.
 
+### Turbo conflict path
+
+For a repository that is already conflicted — or one where a fix should be
+cherry-picked and resolved without the full phase pipeline — use the separate
+turbo entry point:
+
+```bash
+python -m auto_bug_fix.run_turbo \
+  --repo /path/to/repo --fix <commit> --model <model> --write
+```
+
+It rebuilds conflicts in `diff3` style when Git used the default style, tries
+whole-file mechanical application, relocates hunks only when their context is
+an **exact byte-for-byte** match, and makes one small validated model call per
+remaining conflict. It splices only the fix's changed lines; target lines the
+fix does not touch are never taken from the incoming side. It writes a file only
+when every conflict in that file is valid. The resolver itself does not build,
+test, or commit a resolution; `--fix` mutates the repository (and may create a
+clean cherry-pick commit), so it requires `--write`. See
+[turbo/README.md](turbo/README.md).
+
+The same turbo resolver can be enabled inside the full pipeline:
+
+```yaml
+advanced:
+  turbo: true
+```
+
+For a single fix commit, this mode **skips Phase 0 through Phase 1.5** and
+starts at the cherry-pick. It runs the mechanical pass, the turbo resolver, and
+a build/test check. The explicit operator allowlist is applied directly to the
+state, and an empty/already-applied cherry-pick stops with `PipelineStop`
+instead of entering force-resolve and Phase 4b. The turbo candidate is committed
+as the normal `Port` commit before Phase 4a, so a repair is a separate fixup
+instead of becoming the port itself. A failed build improves the turbo candidate
+in place; the frozen-base reset is only the last resort after the bounded repair
+loop also fails. Either path continues through Phase 3a.1, Phase 3a.2, Phase 4,
+Phase 4.5, and Phase 5:
+
+```text
+cherry-pick
+  → mechanical apply
+  → turbo hunk resolution
+  → Port … commit
+  → build/test
+      ├── pass → Phase 3a.1 → Phase 3a.2
+      └── fail → bounded Phase 4a repair on the turbo candidate
+                   ├── pass → Phase 3a.1 → Phase 3a.2
+                   └── fail → reset to frozen base → existing resolver
+                               → Phase 3a.1 → Phase 3a.2
+  → Phase 4 build/test (reused when 4a verified the same tree)
+  → Phase 4.5 equivalence
+  → Phase 5 dossier
+```
+
+Phase 4a runs the project's build and tests. Phase 4 reuses that result when
+finalization did not change the tree; otherwise it runs again. This mode does
+not run Phase 0 triage, the Phase 1 baseline, semantic triage, prerequisite
+discovery, test port, or RED, so a pre-existing failure can still look new to
+Phase 4a.
+
+With `fix.commits`, turbo is a **per-commit resolver inside the series loop**.
+Phase 0.5 triage, cluster planning, the skip/drop policy, and test port are
+kept; commits are applied one at a time (batching is disabled for turbo); the
+per-commit turbo resolution commits each `Port` but does **not** run build/test
+or Phase 4a after every intermediate commit. Build/test and Phase 4a run once
+after the series; cluster plan `verify` predicates are separate. A failed turbo
+commit falls back to the established resolver for that commit. This preserves
+the series boundaries without turning every intermediate state into a
+build/test/repair cycle.
+
 ### Deterministic safety nets (Phase 3a)
 
 Each is individually toggleable under `advanced:` so runs can ablate them.
