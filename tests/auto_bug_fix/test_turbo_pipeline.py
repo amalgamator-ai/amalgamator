@@ -12,6 +12,7 @@ from auto_bug_fix.run_bug_fix import (
     PipelineState,
     PipelineStop,
     _apply_cherry_pick,
+    _clean_new_untracked_paths,
     _clean_untracked_fix_paths,
     _phase_4_can_reuse,
     _repair_touched_paths,
@@ -298,7 +299,7 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
         "auto_bug_fix.run_bug_fix.cherry_pick_and_resolve", return_value="clean"
     )
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="")
-    mocker.patch("auto_bug_fix.run_bug_fix.phase_4_verify", return_value=True)
+    verify = mocker.patch("auto_bug_fix.run_bug_fix.phase_4_verify", return_value=True)
     mocker.patch("auto_bug_fix.run_bug_fix._record_verify_gate")
     mocker.patch(
         "auto_bug_fix.run_bug_fix.phase_4_5_semantic_equivalence",
@@ -321,6 +322,7 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
     _dossier, run_tracker = _run_pipeline_phases(config, claude_cfg, state, tracker)
 
     cherry_pick.assert_called_once()
+    verify.assert_called_once()
     assert run_tracker.outcome == "success"
     assert _gates(run_tracker)["turbo"] == "on"
     assert state.allowed_modules == ["lib/url.c"]
@@ -402,7 +404,7 @@ def test_turbo_series_keeps_policy_and_defers_verify(
         "auto_bug_fix.run_bug_fix.cherry_pick_and_resolve", return_value="clean"
     )
     mocker.patch("auto_bug_fix.run_bug_fix._compute_fix_diff", return_value="")
-    mocker.patch("auto_bug_fix.run_bug_fix.phase_4_verify", return_value=True)
+    verify = mocker.patch("auto_bug_fix.run_bug_fix.phase_4_verify", return_value=True)
     mocker.patch("auto_bug_fix.run_bug_fix._record_verify_gate")
     mocker.patch(
         "auto_bug_fix.run_bug_fix.phase_4_5_semantic_equivalence",
@@ -427,6 +429,7 @@ def test_turbo_series_keeps_policy_and_defers_verify(
     triage.assert_called_once()
     semantic.assert_called_once()
     cleanup.assert_called_once()
+    verify.assert_called_once()
     assert cherry_pick.call_count == 2
     assert all(call.kwargs["defer_turbo_verify"] for call in cherry_pick.call_args_list)
     assert _gates(run_tracker)["turbo_series"] == "on"
@@ -569,7 +572,7 @@ def test_empty_pick_stops_instead_of_escalating_to_force_resolve(
         )
 
 
-def test_clean_untracked_fix_paths_only_removes_blockers(tmp_path):
+def test_clean_untracked_fix_paths_only_removes_blockers(tmp_path, bug_cfg):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -587,12 +590,61 @@ def test_clean_untracked_fix_paths_only_removes_blockers(tmp_path):
 
     (repo / "added.txt").write_text("local work\n", encoding="utf-8")
     (repo / "keep-me.txt").write_text("unrelated\n", encoding="utf-8")
+    config = replace(bug_cfg, repo_path=str(repo))
 
-    removed = _clean_untracked_fix_paths(str(repo), fix)
+    removed = _clean_untracked_fix_paths(config, fix)
 
     assert removed == ["added.txt"]
     assert not (repo / "added.txt").exists()
     assert (repo / "keep-me.txt").exists()
+
+
+def test_clean_untracked_fix_paths_treats_brackets_literally(tmp_path, bug_cfg):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "test[0-9].txt").write_text("fix\n", encoding="utf-8")
+    _git(repo, "add", "test[0-9].txt")
+    _git(repo, "commit", "-m", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+
+    (repo / "test1.txt").write_text("pre-existing work\n", encoding="utf-8")
+    (repo / "test[0-9].txt").write_text("blocker\n", encoding="utf-8")
+    config = replace(bug_cfg, repo_path=str(repo))
+
+    removed = _clean_untracked_fix_paths(config, fix)
+
+    assert removed == ["test[0-9].txt"]
+    assert not (repo / "test[0-9].txt").exists()
+    assert (repo / "test1.txt").read_text(encoding="utf-8") == "pre-existing work\n"
+
+
+def test_clean_new_untracked_paths_treats_brackets_literally(tmp_path, bug_cfg):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-m", "base")
+
+    (repo / "test1.txt").write_text("pre-existing work\n", encoding="utf-8")
+    (repo / "test[0-9].txt").write_text("scratch\n", encoding="utf-8")
+    config = replace(bug_cfg, repo_path=str(repo))
+
+    removed = _clean_new_untracked_paths(config, {"test1.txt"})
+
+    assert removed == ["test[0-9].txt"]
+    assert not (repo / "test[0-9].txt").exists()
+    assert (repo / "test1.txt").read_text(encoding="utf-8") == "pre-existing work\n"
 
 
 def test_turbo_complete_records_token_usage(tmp_path, claude_cfg, mocker):

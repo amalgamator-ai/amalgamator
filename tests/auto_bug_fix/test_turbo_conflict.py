@@ -319,6 +319,103 @@ def test_check_resolution_rejects_dropped_target_change_outside_fix_edit():
     assert "drops target change" in result.reason
 
 
+def test_check_resolution_accepts_a_fix_readding_a_target_removed_line():
+    # D': the target changed return -1; to return -ERANGE;, while the fix adds
+    # a new check that returns -1.  The correct merge has one return -1; and
+    # must not be rejected as "reintroduces target-removed line".
+    text = (
+        "int f(int total, int a)\n"
+        "{\n"
+        "<<<<<<< HEAD\n"
+        "    if (a < 0)\n"
+        "        return -ERANGE;\n"
+        "    return 0;\n"
+        "||||||| base\n"
+        "    if (a < 0)\n"
+        "        return -1;\n"
+        "    return 0;\n"
+        "=======\n"
+        "    if (a < 0)\n"
+        "        return -1;\n"
+        "    if (total > LIM - a)\n"
+        "        return -1;\n"
+        "    return 0;\n"
+        ">>>>>>> fix\n"
+        "}\n"
+    )
+    conflict = parse_conflicts("f.c", text, context_lines=1)[0]
+    resolved = (
+        conflict.head_context
+        + "    if (a < 0)\n"
+        + "        return -ERANGE;\n"
+        + "    if (total > LIM - a)\n"
+        + "        return -1;\n"
+        + "    return 0;\n"
+        + conflict.tail_context
+    )
+
+    result = check_resolution(conflict, resolved)
+
+    assert result.ok, result.reason
+
+
+def test_check_resolution_accepts_a_fix_moving_a_line():
+    # The fix removes int moved; and re-adds it after the target's rename.
+    # A presence check would reject the correct merge because the line is
+    # still in the body; the expected count is one.
+    text = (
+        "int a;\n"
+        "<<<<<<< HEAD\n"
+        "int a;\n"
+        "int moved;\n"
+        "int b2;\n"
+        "||||||| base\n"
+        "int a;\n"
+        "int moved;\n"
+        "int b;\n"
+        "=======\n"
+        "int a;\n"
+        "int b;\n"
+        "int moved;\n"
+        ">>>>>>> fix\n"
+        "int c;\n"
+    )
+    conflict = parse_conflicts("f.c", text, context_lines=1)[0]
+    resolved = (
+        conflict.head_context
+        + "int a;\n"
+        + "int b2;\n"
+        + "int moved;\n"
+        + conflict.tail_context
+    )
+
+    result = check_resolution(conflict, resolved)
+
+    assert result.ok, result.reason
+
+
+def test_check_resolution_accepts_an_empty_delete_block():
+    # Git splits a move into a delete block plus a cleanly merged re-add.
+    # Deleting the block (empty body) is the correct answer, even though it
+    # equals the empty incoming side.
+    text = (
+        "int a;\n"
+        "<<<<<<< HEAD\n"
+        "int moved;\n"
+        "||||||| base\n"
+        "int moved;\n"
+        "=======\n"
+        ">>>>>>> fix\n"
+        "int b;\n"
+    )
+    conflict = parse_conflicts("f.c", text, context_lines=1)[0]
+    resolved = conflict.head_context + conflict.tail_context
+
+    result = check_resolution(conflict, resolved)
+
+    assert result.ok, result.reason
+
+
 def test_check_resolution_rejects_unchanged_ours():
     conflict = parse_conflicts("f.c", SINGLE, context_lines=1)[0]
 

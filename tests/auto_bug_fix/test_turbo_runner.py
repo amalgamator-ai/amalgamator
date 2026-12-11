@@ -373,6 +373,94 @@ def test_manual_resolution_is_not_overwritten(tmp_path):
     assert "<<<<<<<" in current
 
 
+def test_split_conflict_blocks_are_not_mistaken_for_manual_edits(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "merge.conflictStyle", "merge")
+    base = (
+        "int fa(void) { return 0; }\n"
+        "}\n"
+        "}\n"
+        "}\n"
+        "\n"
+        "int fb(void) { return 0; }\n"
+    )
+    (repo / "f.c").write_text(base, encoding="utf-8")
+    _git(repo, "add", "f.c")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "f.c").write_text(base.replace("return 0;", "return 1;"), encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "f.c").write_text(base.replace("return 0;", "return 2;"), encoding="utf-8")
+    _git(repo, "commit", "-am", "ours")
+    _git(repo, "cherry-pick", fix, check=False)
+
+    calls = 0
+
+    def complete(_prompt: str) -> str:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("model called")
+
+    run = resolve_repository(
+        str(repo),
+        complete,
+        model="fake",
+        context_lines=0,
+        write=False,
+        use_locator=False,
+        use_mechanical=False,
+    )
+
+    assert calls > 0
+    assert "manual conflict edits" not in run.files[0].error
+
+
+def test_add_add_conflict_is_handled(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "merge.conflictStyle", "merge")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "f.c").write_text("value = theirs\n", encoding="utf-8")
+    _git(repo, "add", "f.c")
+    _git(repo, "commit", "-m", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "f.c").write_text("value = ours\n", encoding="utf-8")
+    _git(repo, "add", "f.c")
+    _git(repo, "commit", "-m", "ours")
+    _git(repo, "cherry-pick", fix, check=False)
+
+    run = resolve_repository(
+        str(repo),
+        lambda _prompt: (
+            "<|patched_code|>\nvalue = ours\nvalue = theirs\n<|/patched_code|>\n"
+        ),
+        model="fake",
+        context_lines=0,
+        write=True,
+        use_locator=False,
+        use_mechanical=False,
+    )
+
+    assert run.ok
+    assert (repo / "f.c").read_text(encoding="utf-8") == (
+        "value = ours\nvalue = theirs\n"
+    )
+    assert unmerged_paths(str(repo)) == []
+
+
 def test_git_add_failure_is_reported(tmp_path, mocker):
     repo = _init_repo(tmp_path)
     real_run_git = runner._run_git

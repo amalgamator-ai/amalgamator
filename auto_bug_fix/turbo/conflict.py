@@ -441,7 +441,7 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
         body = body[len(conflict.head_context) :]
     if conflict.tail_context and body.endswith(conflict.tail_context):
         body = body[: -len(conflict.tail_context)]
-    if body == conflict.theirs:
+    if body == conflict.theirs and body.strip():
         return ResolutionCheck(
             False,
             "resolution is the incoming side verbatim; target changes may be lost",
@@ -455,11 +455,20 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
     # and must not satisfy a target-preservation or fix-applied check: a line
     # the target added in the body can also appear in the surrounding context.
     body_counts = Counter(line.strip() for line in body.splitlines() if line.strip())
+    base_counts = Counter(
+        line.strip() for line in conflict.base.splitlines() if line.strip()
+    )
     target_added_counts = Counter(
         line.strip() for line in target_added.elements() if line.strip()
     )
     target_removed_counts = Counter(
         line.strip() for line in target_removed.elements() if line.strip()
+    )
+    fix_added_counts = Counter(
+        line.strip() for line in fix_added.elements() if line.strip()
+    )
+    fix_removed_counts = Counter(
+        line.strip() for line in fix_removed.elements() if line.strip()
     )
     target_added_keys = set(target_added_counts)
 
@@ -471,9 +480,17 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
             False,
             f"resolution drops target change: {dropped_target[0]!r}",
         )
-    reintroduced = sorted(
-        line for line, count in target_removed_counts.items() if body_counts[line] > 0
-    )
+    # A fix may legitimately re-add the same line (or add a new occurrence)
+    # after the target removed one.  Compare expected counts, not presence.
+    reintroduced = []
+    for line, removed in target_removed_counts.items():
+        expected = (
+            max(0, base_counts[line] - removed)
+            + target_added_counts[line]
+            + fix_added_counts[line]
+        )
+        if body_counts[line] > expected:
+            reintroduced.append(line)
     if reintroduced:
         return ResolutionCheck(
             False,
@@ -489,17 +506,16 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
     # Comment-stripped body for the fix-applied check.  This keeps C
     # preprocessor lines and pointer assignments (``#include``, ``*p = ...``)
     # as code; the old line-prefix heuristic misclassified both as comments.
+    # Strip comments from the base too, or a commented base line looks novel.
     body_code = _without_comments(body, conflict.path)
-    resolved_added, _resolved_removed = _line_delta(conflict.base, body_code)
+    base_code = _without_comments(conflict.base, conflict.path)
+    resolved_added, _resolved_removed = _line_delta(base_code, body_code)
     resolved_added_counts = Counter(
         line.strip() for line in resolved_added.elements() if line.strip()
     )
     novel_added = {
         line for line in resolved_added_counts if line not in target_added_keys
     }
-    fix_added_counts = Counter(
-        line.strip() for line in fix_added.elements() if line.strip()
-    )
     fix_added_keys = set(fix_added_counts)
     body_keys = set(body_counts)
     if fix_added_keys and not (fix_added_keys & body_keys) and not novel_added:
@@ -507,14 +523,17 @@ def check_resolution(conflict: Conflict, resolved: str) -> ResolutionCheck:
             False,
             "fix not applied: resolution only reproduces the target side",
         )
-    fix_removed_counts = Counter(
-        line.strip() for line in fix_removed.elements() if line.strip()
-    )
-    kept_removed = sorted(
-        line
-        for line, _count in fix_removed_counts.items()
-        if body_counts[line] > 0 and line not in target_added_keys
-    )
+    # A move removes and re-adds the same line; the fix's own addition and a
+    # target re-add are legitimate occurrences.  Compare expected counts.
+    kept_removed = []
+    for line, removed in fix_removed_counts.items():
+        expected = (
+            max(0, base_counts[line] - removed)
+            + fix_added_counts[line]
+            + target_added_counts[line]
+        )
+        if body_counts[line] > expected:
+            kept_removed.append(line)
     if kept_removed:
         return ResolutionCheck(
             False,

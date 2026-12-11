@@ -2026,33 +2026,41 @@ def _discard_fused_session(repo: str, base_head: str) -> bool:
     return True
 
 
-def _clean_new_untracked_paths(repo: str, before: set[str] | None) -> list[str]:
+def _clean_new_untracked_paths(
+    config: BugFixConfig, before: set[str] | None
+) -> list[str]:
     """Remove untracked paths created after *before*; preserve the rest."""
 
     if before is None:
         return []
+    repo = config.repo_path
     current = set(_untracked_paths(repo))
     new_paths = sorted(current - before)
     if not new_paths:
         return []
     log.warning(
-        "Removing %d untracked path(s) created by the failed turbo/4a " "session: %s",
+        "Removing %d untracked path(s) created by the failed turbo/4a session: %s",
         len(new_paths),
         ", ".join(new_paths[:10]),
     )
-    _run_git(repo, ["clean", "-fd", "--", *new_paths])
+    if not _run_git_pathspec_batches(config, ["clean", "-fd", "--"], new_paths):
+        log.warning(
+            "Could not remove every untracked path created by the failed session"
+        )
     return new_paths
 
 
-def _clean_untracked_fix_paths(repo: str, commit: str) -> list[str]:
+def _clean_untracked_fix_paths(config: BugFixConfig, commit: str) -> list[str]:
     """Remove only untracked paths that would block re-applying *commit*.
 
     A failed resolver or a build/test repair can leave untracked files behind
     after ``git reset --hard``.  A blanket ``git clean -fd`` would also delete
     the caller's unrelated untracked work, so this is scoped to paths the fix
-    itself writes.
+    itself writes.  Paths are literal pathspecs: a filename such as
+    ``test[0-9].txt`` must not glob-delete a pre-existing ``test1.txt``.
     """
 
+    repo = config.repo_path
     status = git_status_porcelain_all(repo)
     if not status.success:
         return []
@@ -2075,7 +2083,8 @@ def _clean_untracked_fix_paths(repo: str, commit: str) -> list[str]:
         len(blockers),
         ", ".join(blockers[:10]),
     )
-    _run_git(repo, ["clean", "-fd", "--", *blockers])
+    if not _run_git_pathspec_batches(config, ["clean", "-fd", "--"], blockers):
+        log.warning("Could not remove every untracked path that blocks the re-pick")
     return blockers
 
 
@@ -3565,35 +3574,22 @@ def _run_build_and_test(
                 config.test_command,
             )
             return False, build_stdout, build_stderr, test_stdout, test_stderr, ""
-        failures = parse_test_failures(test_stdout, test_stderr)
-        if failures:
-            # Named failures — the baseline says which of them are pre-existing.
-            passed, _ = check_regression(failures, state.baseline)
-        elif test_exit != 0:
-            # The command failed but produced nothing the parser recognized, so
-            # there is nothing to compare against the baseline. Treating that as
-            # a pass would let any failing test command through. Excuse it only
-            # if the baseline failed the same opaque way — the same rule the
-            # lint check below already applies.
-            passed = state.baseline_test_exit != 0
-            if passed:
-                log.info(
-                    "Test command failed (exit %d) with no parseable failures, "
-                    "but the baseline failed the same way — treating as "
-                    "pre-existing: %s",
-                    test_exit,
-                    config.test_command,
-                )
-            else:
-                log.warning(
-                    "Test command failed (exit %d) with no parseable "
-                    "failures and a clean baseline — treating as a "
-                    "verification failure: %s",
-                    test_exit,
-                    config.test_command,
-                )
-        else:
-            passed = True
+        passed = _test_exit_counts_as_pass(test_exit, test_stdout, test_stderr, state)
+        if passed and test_exit != 0:
+            log.info(
+                "Test command failed (exit %d) with no parseable failures, "
+                "but the baseline failed the same way — treating as "
+                "pre-existing: %s",
+                test_exit,
+                config.test_command,
+            )
+        elif not passed:
+            log.warning(
+                "Test command failed (exit %d) — treating as a verification "
+                "failure: %s",
+                test_exit,
+                config.test_command,
+            )
     else:
         passed = True
 
@@ -6652,6 +6648,7 @@ def _try_turbo_resolution(
             use_mechanical=False,
             stop_on_failure=True,
             require_all_text=True,
+            guard_manual_edits=False,
         )
     except PipelineStop:
         raise
@@ -6892,8 +6889,8 @@ def cherry_pick_and_resolve(
         )
         git_cherry_pick_abort(config.repo_path)
         git_reset_hard(config.repo_path, base_head)
-        _clean_new_untracked_paths(config.repo_path, turbo_untracked_before)
-        _clean_untracked_fix_paths(config.repo_path, commit)
+        _clean_new_untracked_paths(config, turbo_untracked_before)
+        _clean_untracked_fix_paths(config, commit)
         outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
             config, state, commit, label, skip_set, drop_empty=drop_empty
         )
