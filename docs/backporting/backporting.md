@@ -103,5 +103,8 @@ Complete field tables: [Case YAML reference](../../auto_bug_fix/README.md#case-y
 - Use disposable `workdir` paths; the pipeline creates git worktrees there.
 - Provide real build and test commands when possible — they are the verification
   gate. Empty commands skip verification and weaken the safety story.
+- A test-command timeout is always a verification failure, even when the
+  baseline timed out the same way: a timeout means verification did not
+  complete. Phase 4 and Phase 4a use the same rule.
 - Prefer named profiles + `strict: true` in shared registries to catch typos.
 - Keep secrets out of committed case files.

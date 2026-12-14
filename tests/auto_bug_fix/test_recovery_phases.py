@@ -278,6 +278,38 @@ def test_phase_4a_escalates_when_the_agent_makes_no_changes(tmp_path, monkeypatc
     assert len(calls) == 1
 
 
+def test_phase_4a_detects_an_edit_to_an_already_dirty_file(tmp_path, monkeypatch):
+    """A recovery edit often targets a file a prior resolver already dirtied.
+
+    The path set is unchanged in that case; the content hash is what proves
+    the agent did work.
+    """
+    repo = _init_repo(tmp_path)
+    (repo / "tracked.txt").write_text("candidate\n")
+
+    def repair(config, _call_number):
+        (Path(config.cwd) / "tracked.txt").write_text("fixed\n")
+
+    calls = _patch_claude_run(monkeypatch, repair)
+
+    phase_4a_build_recovery(
+        _config(
+            repo,
+            build_command="grep -q '^fixed$' tracked.txt",
+            test_command="true",
+            max_build_test_retries=2,
+        ),
+        _claude_config(repo),
+        PipelineState(),
+        tracker=None,
+        fix_diff="",
+    )
+
+    assert len(calls) == 1
+    assert _git(repo, "show", "HEAD:tracked.txt").stdout == "fixed\n"
+    assert _git(repo, "status", "--porcelain").stdout.strip() == ""
+
+
 def test_phase_4a_treats_an_opaque_nonzero_exit_as_a_failure(tmp_path, monkeypatch):
     repo = _init_repo(tmp_path)
     calls = _patch_claude_run(monkeypatch)
@@ -297,6 +329,38 @@ def test_phase_4a_treats_an_opaque_nonzero_exit_as_a_failure(tmp_path, monkeypat
         )
 
     assert len(calls) == 1
+
+
+def test_phase_4a_final_check_rejects_opaque_nonzero_exit(tmp_path, monkeypatch):
+    """The after-loop check must use the same opaque-exit rule as the loop.
+
+    Otherwise a final-attempt test command that exits non-zero with
+    unrecognised output is reported as a pass, and turbo's Phase 4 reuse can
+    record verify=passed on a failing tree.
+    """
+
+    repo = _init_repo(tmp_path)
+
+    def repair(config, _call_number):
+        (Path(config.cwd) / "tracked.txt").write_text("fixed\n")
+        _git(config.cwd, "add", "tracked.txt")
+        _git(config.cwd, "commit", "-m", "repair")
+
+    _patch_claude_run(monkeypatch, repair)
+
+    with pytest.raises(PipelineEscalation, match="still failing"):
+        phase_4a_build_recovery(
+            _config(
+                repo,
+                build_command="true",
+                test_command="exit 2",
+                max_build_test_retries=1,
+            ),
+            _claude_config(repo),
+            PipelineState(),
+            tracker=None,
+            fix_diff="",
+        )
 
 
 def test_phase_4a_excuses_an_opaque_failure_the_baseline_also_had(

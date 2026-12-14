@@ -468,6 +468,8 @@ def parse_bug_fix_config(
             str(commit).strip() for commit in fix.get("commits") or []
         ]
 
+    turbo = bool(advanced.get("turbo", False))
+
     # External resolver context: optional Markdown file with prior
     # resolver output + deterministic check findings. Missing file is a
     # load-time error (unlike a runtime degradation, a typo'd path would
@@ -525,6 +527,7 @@ def parse_bug_fix_config(
         blind_review=bool(advanced.get("blind_review", True)),
         profile=profile_name,
         profile_version=profile_version,
+        turbo=turbo,
         fused_resolution=bool(advanced.get("fused_resolution", False)),
         fused_pre_red=bool(advanced.get("fused_pre_red", False)),
         fused_compact_prompts=bool(advanced.get("fused_compact_prompts", False)),
