@@ -12,6 +12,7 @@ from auto_bug_fix.run_bug_fix import (
     PipelineState,
     PipelineStop,
     _apply_cherry_pick,
+    _blind_review_gate,
     _clean_new_untracked_paths,
     _clean_untracked_fix_paths,
     _phase_4_can_reuse,
@@ -223,6 +224,7 @@ def test_turbo_success_calls_finalize(tmp_path, bug_cfg, claude_cfg, mocker):
 
     assert accepted
     finalize.assert_called_once()
+    assert finalize.call_args.kwargs["conflicted_files"] == ["f.c"]
     assert _gates(tracker)["turbo_repair"] == "skipped"
 
 
@@ -351,6 +353,22 @@ def test_clean_pick_clears_a_stale_turbo_port_sha(bug_cfg, claude_cfg, mocker):
 
     assert result == "clean"
     assert state.turbo_port_commit_sha == ""
+
+
+def test_blind_review_gate_uses_profile_thresholds(bug_cfg, mocker):
+    mocker.patch("auto_bug_fix.run_bug_fix._resolved_hunk_count", return_value=7)
+    quick = replace(bug_cfg, review_min_conflicts=5, review_min_resolved_hunks=25)
+    assert _blind_review_gate(quick, "repo", "base", []) == (False, 0, 7)
+    assert _blind_review_gate(quick, "repo", "base", ["a", "b"]) == (
+        False,
+        2,
+        7,
+    )
+    assert _blind_review_gate(quick, "repo", "base", ["a"] * 6)[0] is True
+
+    full = replace(bug_cfg, review_min_conflicts=0, review_min_resolved_hunks=0)
+    assert _blind_review_gate(full, "repo", "base", [])[0] is True
+    assert _blind_review_gate(full, "repo", "base", ["a"])[0] is True
 
 
 def test_cherry_pick_passes_defer_turbo_verify(tmp_path, bug_cfg, claude_cfg, mocker):

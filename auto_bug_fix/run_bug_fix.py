@@ -6828,6 +6828,7 @@ def _try_turbo_resolution(
         idle_turns=config.resolution_idle_turns,
         wall_optimizations=False,
     )
+    turbo_conflicted_files = [item.path for item in turbo_run.files if item.conflicts]
     _finalize_resolution(
         config,
         claude_config_resolve,
@@ -6839,6 +6840,7 @@ def _try_turbo_resolution(
         base_head,
         fix_diff,
         context,
+        conflicted_files=turbo_conflicted_files,
     )
     if defer_verify:
         state.turbo_series_resolved += 1
@@ -7006,6 +7008,7 @@ def cherry_pick_and_resolve(
             base_head,
             fix_diff,
             context,
+            conflicted_files=original_uu_files,
         )
 
     if tracker:
@@ -7121,6 +7124,7 @@ def cherry_pick_and_resolve(
                 base_head,
                 fix_diff,
                 context,
+                conflicted_files=original_uu_files,
             )
         log.warning(
             "%s: attempt %d: %d conflicts remain", label, attempt, len(still_conflicted)
@@ -7196,6 +7200,33 @@ def _resolved_hunk_count(repo: str, base_head: str, files: list[str]) -> int:
         return sys.maxsize
     text = result.stdout.decode("utf-8", errors="replace")
     return sum(1 for line in text.split("\n") if line.startswith("@@"))
+
+
+def _blind_review_gate(
+    config: BugFixConfig,
+    repo: str,
+    base_head: str,
+    conflicted_files: list[str],
+) -> tuple[bool, int, int]:
+    """Apply the profile's review thresholds to one resolution.
+
+    Fused and per-chunk/turbo resolutions must use the same gate; otherwise
+    ``quick`` skips review for a small fused resolution but pays for one after
+    a small turbo resolution.
+    """
+
+    resolved_hunks = _resolved_hunk_count(repo, base_head, conflicted_files)
+    # 0/0 means "review every resolution", including a mechanical resolution
+    # that no longer has an unmerged file to count.
+    always_review = (
+        config.review_min_conflicts == 0 and config.review_min_resolved_hunks == 0
+    )
+    warranted = (
+        always_review
+        or len(conflicted_files) > config.review_min_conflicts
+        or resolved_hunks > config.review_min_resolved_hunks
+    )
+    return warranted, len(conflicted_files), resolved_hunks
 
 
 def _run_fused_resolution(
@@ -7374,10 +7405,8 @@ def _run_fused_resolution(
                 "gate as a human spot-check, not a fallback.",
                 "Phase 2+3a fused session",
             )
-    resolved_hunks = _resolved_hunk_count(repo, base_head, conflicted_files)
-    review_warranted = (
-        len(conflicted_files) > config.review_min_conflicts
-        or resolved_hunks > config.review_min_resolved_hunks
+    review_warranted, review_conflicts, resolved_hunks = _blind_review_gate(
+        config, repo, base_head, conflicted_files
     )
     if config.blind_review and review_warranted:
         _run_triage_blind_review(
@@ -7391,7 +7420,7 @@ def _run_fused_resolution(
         log.info(
             "Phase 3a.2 — blind review skipped: %d conflict(s) / %d hunk(s) "
             "<= review_min_conflicts=%d, review_min_resolved_hunks=%d",
-            len(conflicted_files),
+            review_conflicts,
             resolved_hunks,
             config.review_min_conflicts,
             config.review_min_resolved_hunks,
@@ -7399,7 +7428,7 @@ def _run_fused_resolution(
         if tracker is not None:
             tracker.record_gate(
                 "blind_review",
-                f"skipped ({len(conflicted_files)} files / "
+                f"skipped ({review_conflicts} files / "
                 f"{resolved_hunks} hunks below thresholds)",
             )
     if config.blind_review:
@@ -7485,6 +7514,7 @@ def _finalize_resolution(
     base_head: str,
     fix_diff: str,
     context: str,
+    conflicted_files: list[str] | None = None,
 ) -> str:
     """Commit the resolution, run deterministic post-passes, then Phase 3a.1.
 
@@ -7917,13 +7947,38 @@ def _finalize_resolution(
                     log.warning("Post-3a.1 token re-audit failed: %s", e)
 
     if config.blind_review:
-        _run_triage_blind_review(
-            config,
-            claude_config_resolve,
-            state,
-            tracker,
-            base_head,
-        )
+        if conflicted_files is None:
+            # Direct callers may not know the conflict set.  Preserve the
+            # conservative old behaviour and review; the pipeline passes the
+            # exact set so the profile gate applies.
+            review_warranted, review_conflicts, resolved_hunks = (True, 0, 0)
+        else:
+            review_warranted, review_conflicts, resolved_hunks = _blind_review_gate(
+                config, repo, base_head, conflicted_files
+            )
+        if review_warranted:
+            _run_triage_blind_review(
+                config,
+                claude_config_resolve,
+                state,
+                tracker,
+                base_head,
+            )
+        else:
+            log.info(
+                "Phase 3a.2 — blind review skipped: %d conflict(s) / %d hunk(s) "
+                "<= review_min_conflicts=%d, review_min_resolved_hunks=%d",
+                review_conflicts,
+                resolved_hunks,
+                config.review_min_conflicts,
+                config.review_min_resolved_hunks,
+            )
+            if tracker is not None:
+                tracker.record_gate(
+                    "blind_review",
+                    f"skipped ({review_conflicts} files / "
+                    f"{resolved_hunks} hunks below thresholds)",
+                )
 
     # The Phase 3a.1 and 3a.2 agents commit for themselves too, after the
     # strip above — run the guard once more over everything they added.
