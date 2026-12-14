@@ -331,6 +331,28 @@ def test_turbo_pipeline_skips_phase_0_through_1_5(
     assert any(item.label == "Operator allowlist" for item in state.dossier.items)
 
 
+def test_clean_pick_clears_a_stale_turbo_port_sha(bug_cfg, claude_cfg, mocker):
+    config = replace(bug_cfg, turbo=True)
+    mocker.patch(
+        "auto_bug_fix.run_bug_fix._apply_cherry_pick",
+        return_value=("clean", [], []),
+    )
+    state = PipelineState()
+    state.turbo_port_commit_sha = "stale-sha"
+
+    result = cherry_pick_and_resolve(
+        config,
+        claude_cfg,
+        state,
+        None,
+        commit="commit1",
+        label="commit 1/1",
+    )
+
+    assert result == "clean"
+    assert state.turbo_port_commit_sha == ""
+
+
 def test_cherry_pick_passes_defer_turbo_verify(tmp_path, bug_cfg, claude_cfg, mocker):
     config = replace(
         bug_cfg,

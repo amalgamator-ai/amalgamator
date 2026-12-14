@@ -29,7 +29,26 @@ CODE_END = "<|/code|>"
 RESULT_START = "<|patched_code|>"
 RESULT_END = "<|/patched_code|>"
 
+TURBO_OUTPUT_MIN_TOKENS = 8192
+TURBO_OUTPUT_MAX_TOKENS = 32768
+
 CompleteFn = Callable[[str], str]
+
+
+def output_token_cap(prompt: str) -> int:
+    """Return a size-aware output cap for one turbo conflict replacement.
+
+    A fixed 8K cap can truncate a large conflict block and force a fallback.
+    The replacement is at most the size of the disputed code, so a quarter of
+    the prompt bytes is a conservative token estimate.  The floor keeps small
+    conflicts at the old budget; the ceiling matches the model profile.
+    """
+
+    return min(
+        TURBO_OUTPUT_MAX_TOKENS,
+        max(TURBO_OUTPUT_MIN_TOKENS, len(prompt) // 4),
+    )
+
 
 _RESULT_RE = re.compile(
     re.escape(RESULT_START) + r"(?P<body>.*?)" + re.escape(RESULT_END),

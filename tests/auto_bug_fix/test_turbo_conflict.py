@@ -6,6 +6,7 @@ from auto_bug_fix.turbo.conflict import (
     apply_resolutions,
     check_resolution,
     contains_conflict_markers,
+    normalize_resolution,
     parse_conflicts,
 )
 
@@ -253,13 +254,17 @@ def test_check_resolution_treats_preprocessor_as_code_not_comment():
     assert check_resolution(conflict, resolved).ok
 
 
-def test_contains_conflict_markers_is_line_anchored():
+def test_contains_conflict_markers_is_line_anchored_and_accepts_indentation():
     assert not contains_conflict_markers(
         "This documentation mentions <<<<<<< HEAD as an example.\n"
     )
     assert not contains_conflict_markers("Title\n=======\nbody\n")
     assert contains_conflict_markers(
         "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> fix\n"
+    )
+    # Match parse_conflicts/_marker_kind: nested conflicts may be indented.
+    assert contains_conflict_markers(
+        "    <<<<<<< HEAD\nours\n    =======\ntheirs\n    >>>>>>> fix\n"
     )
 
 
@@ -414,6 +419,33 @@ def test_check_resolution_accepts_an_empty_delete_block():
     result = check_resolution(conflict, resolved)
 
     assert result.ok, result.reason
+
+
+def test_unterminated_tail_context_stays_unterminated():
+    text = (
+        "def f():\n"
+        "    before = 1\n"
+        "<<<<<<< HEAD\n"
+        "    ours = 2\n"
+        "||||||| base\n"
+        "    base = 2\n"
+        "=======\n"
+        "    theirs = 2\n"
+        ">>>>>>> fix\n"
+        "    after = 3"
+    )
+    conflict = parse_conflicts("f.py", text, context_lines=1)[0]
+    resolved = conflict.head_context + "    merged = 2\n" + conflict.tail_context
+
+    normalized = normalize_resolution(conflict, resolved)
+
+    assert normalized == resolved
+    assert normalized.endswith("    after = 3")
+    assert not normalized.endswith("\n")
+    assert check_resolution(conflict, normalized).ok
+    updated = apply_resolutions(text, [conflict], {conflict.start_line: normalized})
+    assert updated.endswith("    after = 3")
+    assert not updated.endswith("\n")
 
 
 def test_check_resolution_rejects_unchanged_ours():

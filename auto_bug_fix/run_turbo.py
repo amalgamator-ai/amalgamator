@@ -23,6 +23,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from auto_bug_fix.turbo.resolver import output_token_cap
 from auto_bug_fix.turbo.runner import resolve_repository
 
 
@@ -49,7 +50,7 @@ def _make_completer(
             model=model,
             messages=[{"role": "user", "content": prompt}],
             profile=profile,
-            max_tokens=8192,
+            max_tokens=output_token_cap(prompt),
             timeout=600,
         )
         return result.text
@@ -143,6 +144,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.profile and not args.models:
         parser.error("--profile requires --models")
+    if args.models and (args.api_base or args.api_key_file):
+        parser.error(
+            "--api-base/--api-key-file cannot be combined with --models; "
+            "put the endpoint and key in the selected registry profile"
+        )
 
     profile = None
     model = args.model

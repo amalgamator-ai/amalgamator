@@ -29,14 +29,17 @@ _MARKER_END = ">"
 _MIN_MARKER_SIZE = 7
 _PATCH_HEADER_RE = re.compile(r"^(?P<header>@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)")
 _PATCH_LIKE_PREFIXES = ("diff --git ", "--- ", "+++ ")
-_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7,}|\|{7,}|>{7,})(?:[ \t]|$)", re.MULTILINE)
+_CONFLICT_MARKER_RE = re.compile(
+    r"^[ \t]*(?:<{7,}|\|{7,}|>{7,})(?:[ \t]|$)", re.MULTILINE
+)
 
 
 def contains_conflict_markers(text: str) -> bool:
-    """True when *text* contains a real, line-anchored conflict marker.
+    """True when *text* contains a line-anchored conflict marker.
 
-    Substring checks reject files that merely mention marker text in a string,
-    comment, or documentation example.
+    Leading indentation is accepted to match ``_marker_kind``/``parse_conflicts``,
+    which treat an indented marker as a nested conflict.  Substring mentions
+    inside prose, a string, or a comment are still rejected.
     """
 
     return bool(_CONFLICT_MARKER_RE.search(text))
@@ -328,7 +331,12 @@ def normalize_resolution(conflict: Conflict, resolved: str) -> str:
     normalized = _normalize_line_endings(conflict.code, resolved)
     normalized = _strip_code_fence(normalized)
     normalized = _trim_trailing_blank_lines(conflict.tail_context, normalized)
-    if normalized and not normalized.endswith(("\n", "\r")):
+    # A final tail-context line without a terminator is part of the preserved
+    # byte contract; appending a newline here would silently change the file.
+    tail_unterminated = bool(
+        conflict.tail_context and not conflict.tail_context.endswith(("\n", "\r"))
+    )
+    if normalized and not normalized.endswith(("\n", "\r")) and not tail_unterminated:
         normalized += "\r\n" if "\r\n" in conflict.code else "\n"
     return normalized
 
@@ -562,7 +570,10 @@ def apply_resolutions(
                 f"missing resolution for {conflict.path}:{conflict.start_line}"
             )
         replacement = resolutions[conflict.start_line]
-        if not replacement.endswith("\n"):
+        tail_unterminated = bool(
+            conflict.tail_context and not conflict.tail_context.endswith(("\n", "\r"))
+        )
+        if not replacement.endswith("\n") and not tail_unterminated:
             replacement += "\n"
         lines[conflict.replace_start : conflict.replace_end] = replacement.splitlines(
             keepends=True

@@ -115,7 +115,13 @@ def unmerged_paths(repo: str) -> list[str]:
 
 
 def _worktree_is_dirty(repo: str) -> bool:
-    result = _run_git(repo, ["status", "--porcelain"])
+    """True when tracked files have staged or unstaged changes.
+
+    Untracked scratch files do not block ``--fix``; if the cherry-pick would
+    overwrite one, Git reports that itself.
+    """
+
+    result = _run_git(repo, ["status", "--porcelain", "--untracked-files=no"])
     return bool(result.stdout.strip())
 
 

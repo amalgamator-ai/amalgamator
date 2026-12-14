@@ -115,10 +115,12 @@ cherry-pick
 ```
 
 Phase 4a runs the project's build and tests. Phase 4 reuses that result when
-finalization did not change the tree; otherwise it runs again. This mode does
-not run Phase 0 triage, the Phase 1 baseline, semantic triage, prerequisite
-discovery, test port, or RED, so a pre-existing failure can still look new to
-Phase 4a.
+finalization did not change the tree; otherwise it runs again. Test-command
+timeouts are never excused, even when the baseline timed out the same way: a
+timeout means verification did not complete. This rule is shared by Phase 4
+and Phase 4a. This mode does not run Phase 0 triage, the Phase 1 baseline,
+semantic triage, prerequisite discovery, test port, or RED, so a pre-existing
+failure can still look new to Phase 4a.
 
 With `fix.commits`, turbo is a **per-commit resolver inside the series loop**.
 Phase 0.5 triage, cluster planning, the skip/drop policy, and test port are

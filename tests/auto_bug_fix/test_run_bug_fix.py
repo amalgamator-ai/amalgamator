@@ -24,6 +24,7 @@ from auto_bug_fix.run_bug_fix import (
     _resolve_lint_command,
     _run_build_and_test,
     _sanitize_branch_slug,
+    _test_exit_counts_as_pass,
     identify_test_files,
     run_pipeline,
     run_targets,
@@ -358,6 +359,14 @@ def test_test_timeout_means_verify_fail(mock_run, mock_allow, mock_veto):
     passed, *_ = _run_build_and_test(config, state)
     assert passed is False
     assert mock_run.call_count == 2
+
+
+def test_timeout_is_never_excused_by_a_baseline_timeout():
+    state = PipelineState()
+    state.baseline_test_exit = TIMEOUT_EXIT_CODE
+
+    assert _test_exit_counts_as_pass(TIMEOUT_EXIT_CODE, "", "", state) is False
+    assert any(item.label == "Test timeout policy" for item in state.dossier.items)
 
 
 @patch("auto_bug_fix.run_bug_fix.enforce_test_file_veto", return_value=(True, []))

@@ -3573,6 +3573,7 @@ def _run_build_and_test(
                 "Test command timed out — treating as verification failure: %s",
                 config.test_command,
             )
+            _record_test_timeout_policy(state)
             return False, build_stdout, build_stderr, test_stdout, test_stderr, ""
         passed = _test_exit_counts_as_pass(test_exit, test_stdout, test_stderr, state)
         if passed and test_exit != 0:
@@ -3643,8 +3644,8 @@ def _run_build_and_test(
 def _record_allowlist_advisories(config: BugFixConfig, state: PipelineState) -> None:
     """Log the advisory allowlist and test-file-veto checks.
 
-    Split out of ``_run_build_and_test`` so the turbo Phase 4 reuse path
-    keeps the same evidence without rerunning the build and tests.
+    Called at the end of ``_run_build_and_test``; Phase 4 reuse relies on
+    that earlier call and must not repeat it.
     """
 
     repo = config.repo_path
@@ -5118,6 +5119,23 @@ def _repair_known_formatter_failures(
     return remaining
 
 
+def _record_test_timeout_policy(state: PipelineState) -> None:
+    """Record the deliberate timeout rule once in the dossier."""
+
+    dossier = getattr(state, "dossier", None)
+    if dossier is None:
+        return
+    if any(item.label == "Test timeout policy" for item in dossier.items):
+        return
+    dossier.add(
+        "Test timeout policy",
+        "Test command timed out. Timeouts are never excused, even when the "
+        "baseline timed out the same way: a timeout means verification did "
+        "not complete.",
+        "Phase 4 / Phase 4a verification",
+    )
+
+
 def _test_exit_counts_as_pass(
     test_exit: int,
     test_stdout: str,
@@ -5130,9 +5148,13 @@ def _test_exit_counts_as_pass(
     unless the baseline failed the same opaque way.  The old Phase 4a loop used
     this rule but the after-loop final check did not, so a final-attempt opaque
     failure could be reported as a pass and reused by Phase 4.
+
+    Timeouts are never excused, even by a matching baseline timeout: the
+    verification did not complete, so there is no result to compare.
     """
 
     if test_exit == TIMEOUT_EXIT_CODE:
+        _record_test_timeout_policy(state)
         return False
     failures = parse_test_failures(test_stdout, test_stderr)
     if failures:
@@ -6514,6 +6536,7 @@ def _turbo_complete(claude_config: ClaudeConfig, tracker=None) -> Callable[[str]
     LiteLLM's multi-hour default.
     """
 
+    from auto_bug_fix.turbo.resolver import output_token_cap
     from common import llm_client
 
     profile = claude_config.profile
@@ -6524,7 +6547,7 @@ def _turbo_complete(claude_config: ClaudeConfig, tracker=None) -> Callable[[str]
             model=claude_config.model,
             messages=[{"role": "user", "content": prompt}],
             profile=profile,
-            max_tokens=8192,
+            max_tokens=output_token_cap(prompt),
             timeout=600,
         )
         if tracker is not None:
@@ -6857,6 +6880,9 @@ def cherry_pick_and_resolve(
     keeps turbo as the per-commit resolver but defers build/test and Phase 4a
     to the final Phase 4, as series mode requires.
     """
+    # A previous pick in a series may have left a Port SHA behind.  It only
+    # describes the current turbo candidate, so clear it before every pick.
+    state.turbo_port_commit_sha = ""
     skip_set = set(files_to_skip or [])
     outcome, uu_files, conflict_summary_parts = _apply_cherry_pick(
         config, state, commit, label, skip_set, drop_empty=drop_empty
@@ -10659,7 +10685,8 @@ def _run_pipeline_phases(
     try:
         with tracker.phase("Phase 4 — Verify"):
             if _phase_4_can_reuse(config, state):
-                _record_allowlist_advisories(config, state)
+                # Phase 4a's _run_build_and_test already recorded these
+                # advisories; calling it again only duplicates the log lines.
                 _record_verify_gate(config, state, tracker)
                 state.dossier.add(
                     "Verification reused",

@@ -14,6 +14,7 @@ from auto_bug_fix.turbo.resolver import (
     apply_resolution_batch,
     build_prompt,
     extract_resolution,
+    output_token_cap,
     resolve_conflict,
     resolve_conflicts,
 )
@@ -39,6 +40,12 @@ def _conflict():
 
 def _response(body: str) -> str:
     return f"thinking...\n{RESULT_START}\n{body}{RESULT_END}\n"
+
+
+def test_output_token_cap_scales_with_prompt_size():
+    assert output_token_cap("x" * 1000) == 8192
+    assert output_token_cap("x" * 80_000) == 20_000
+    assert output_token_cap("x" * 400_000) == 32768
 
 
 def test_build_prompt_contains_patch_code_and_result_contract():

@@ -42,8 +42,9 @@ through the normal Phase 3a.1/3a.2, Phase 4, Phase 4.5 and Phase 5 steps.
 - A repository or worktree that is already conflicted, or a commit to apply
   with `--fix --write`.
 - Git's default merge style is accepted: the runner rebuilds the base section
-  with `git checkout --conflict=diff3` (write mode) or `git merge-file --diff3`
-  in memory (dry run). No `merge.conflictStyle` configuration is required.
+  with `git checkout --conflict=diff3` in a scratch worktree, for both write
+  mode and dry runs; the real worktree and index are untouched on a dry run.
+  No `merge.conflictStyle` configuration is required.
 
 ## Usage
 
@@ -136,6 +137,9 @@ Useful options:
   first failed file because any failure triggers the established resolver.
 - Relocation is line-based; cross-file moves and build-system prerequisites
   remain outside this layer.
+- `parse_patch` ignores `\ No newline at end of file`, so a hunk that touches
+  a final line without a trailing newline cannot exact-match; relocation
+  declines and the pipeline falls back safely.
 - Single-commit turbo has no Phase 0 triage and no Phase 1 baseline, so a
   pre-existing test failure can look new to Phase 4a. An already-applied fix is
   detected by the empty cherry-pick result, not by a pre-pick patch-id check.

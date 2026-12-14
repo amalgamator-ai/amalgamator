@@ -46,17 +46,13 @@ class PatchHunk:
     def base_lines(self) -> list[str]:
         """Lines removed from or preserved in the base side."""
 
-        return [
-            line[1:] for line in self.body if line[:1] in (" ", "-") and line[:1] != ""
-        ]
+        return [line[1:] for line in self.body if line[:1] in (" ", "-")]
 
     @property
     def remote_lines(self) -> list[str]:
         """Lines preserved in or added to the incoming side."""
 
-        return [
-            line[1:] for line in self.body if line[:1] in (" ", "+") and line[:1] != ""
-        ]
+        return [line[1:] for line in self.body if line[:1] in (" ", "+")]
 
 
 @dataclass(frozen=True)

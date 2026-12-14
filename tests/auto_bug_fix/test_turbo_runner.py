@@ -42,6 +42,28 @@ def _init_repo(tmp_path: Path, *, conflict_style: str | None = "diff3") -> Path:
     return repo
 
 
+def test_prepare_fix_ignores_untracked_scratch(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "fix")
+    (repo / "tracked.txt").write_text("fixed\n", encoding="utf-8")
+    _git(repo, "commit", "-am", "fix")
+    fix = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "main")
+    (repo / "scratch.txt").write_text("local scratch\n", encoding="utf-8")
+
+    result = runner._prepare_fix(str(repo), fix)
+
+    assert result.clean
+    assert (repo / "scratch.txt").read_text(encoding="utf-8") == "local scratch\n"
+
+
 def test_unmerged_paths_reports_conflict(tmp_path):
     repo = _init_repo(tmp_path)
 

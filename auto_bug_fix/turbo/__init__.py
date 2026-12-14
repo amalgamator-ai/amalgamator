@@ -32,6 +32,7 @@ from auto_bug_fix.turbo.resolver import (
     apply_resolution_batch,
     build_prompt,
     extract_resolution,
+    output_token_cap,
     resolve_conflict,
     resolve_conflicts,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "extract_resolution",
     "locate_and_apply",
     "normalize_resolution",
+    "output_token_cap",
     "parse_conflicts",
     "parse_patch",
     "resolve_after_pick",

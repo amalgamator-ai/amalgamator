@@ -21,6 +21,24 @@ def test_profile_without_models_is_rejected(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--api-base", "https://example.invalid/v1"],
+        ["--api-key-file", "/tmp/key"],
+    ],
+)
+def test_models_registry_rejects_connection_flags(tmp_path, extra):
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "default: p\nmodels:\n  p:\n    model: test-model\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit):
+        run_turbo.main(["--repo", str(tmp_path), "--models", str(models), *extra])
+
+
 def test_models_registry_selects_the_default_profile(tmp_path, mocker, capsys):
     models = tmp_path / "models.yaml"
     models.write_text(
