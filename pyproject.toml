@@ -32,6 +32,12 @@ dev = [
     "ruff>=0.17.0",
 ]
 
+[project.scripts]
+amalgamator = "auto_bug_fix.cli:main"
+amalgamator-backport = "auto_bug_fix.run_bug_fix:main"
+amalgamator-scan = "backport_scanner.run_scanner:main"
+amalgamator-dossier = "auto_bug_fix.dossier_human:main"
+
 [tool.setuptools.packages.find]
 include = ["auto_bug_fix*", "backport_scanner*", "common*", "llm*"]
 
