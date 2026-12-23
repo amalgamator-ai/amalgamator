@@ -41,6 +41,54 @@ def _version() -> str:
         return "0.0.0"
 
 
+def _add_backport_flags(parser: argparse.ArgumentParser) -> None:
+    """Add no-YAML backport flags (shared between cli.py and run_bug_fix.py)."""
+    parser.add_argument(
+        "config",
+        nargs="?",
+        default=None,
+        metavar="case.yaml",
+        help="Pipeline YAML/JSON configuration",
+    )
+    parser.add_argument(
+        "--repo", dest="repo", help="Repository path (alias: --source-path)"
+    )
+    parser.add_argument("--source-path", dest="repo", help=argparse.SUPPRESS)
+    parser.add_argument("--commit", dest="commit", help="Fix commit SHA")
+    parser.add_argument("--patch", dest="patch", help="Path to patch file")
+    parser.add_argument(
+        "--target",
+        dest="target",
+        action="append",
+        default=None,
+        help="Target branch (repeatable for multi-target)",
+    )
+    parser.add_argument("--source-branch", dest="source_branch", help="Source branch")
+    parser.add_argument("--source", dest="source_branch", help=argparse.SUPPRESS)
+    parser.add_argument("--build", dest="build", help="Build command")
+    parser.add_argument("--test", dest="test", help="Test command")
+    parser.add_argument("--lint", dest="lint", help="Lint command")
+    parser.add_argument("--file-check-command", dest="file_check_command")
+    parser.add_argument("--issue-id", dest="issue_id", help="Issue identifier")
+    parser.add_argument("--bug-description", dest="bug_description")
+    parser.add_argument("--workdir", dest="workdir", help="Worktree directory")
+    parser.add_argument("--build-subdir", dest="build_subdir")
+    parser.add_argument(
+        "--model", dest="model", help="Model profile id or bare model name"
+    )
+    parser.add_argument(
+        "--models",
+        metavar="PATH",
+        help="Explicit model registry (overrides discovery)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Validate config and print plan without running LLM",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="amalgamator",
@@ -62,16 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "``python -m auto_bug_fix.run_bug_fix <case.yaml>``."
         ),
     )
-    p_backport.add_argument(
-        "config",
-        metavar="case.yaml",
-        help="Pipeline YAML/JSON configuration",
-    )
-    p_backport.add_argument(
-        "--models",
-        metavar="PATH",
-        help="Explicit model registry (overrides discovery)",
-    )
+    _add_backport_flags(p_backport)
 
     # scan — backport scanner
     p_scan = subparsers.add_parser(
@@ -182,10 +221,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "backport":
         from auto_bug_fix.run_bug_fix import main as backport_main
 
-        delegate: list[str] = [args.config]
-        if args.models:
-            delegate.extend(["--models", args.models])
-        return backport_main(delegate)
+        raw = argv if argv is not None else sys.argv[1:]
+        try:
+            idx = raw.index("backport")
+            forward = raw[idx + 1 :]
+        except ValueError:
+            forward = []
+        return backport_main(forward)
 
     if args.subcommand == "scan":
         from backport_scanner.run_scanner import main as scan_main

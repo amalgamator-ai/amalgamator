@@ -336,6 +336,22 @@ refs, creates a worktree per target under `repository.workdir`, runs the phases,
 and exits 0 only if every target succeeded. CLI artifacts go under
 `runs/<case-filename-without-extension>_<timestamp>/` in the working directory.
 
+No-YAML invocation is also supported — the pipeline emits the effective case YAML
+into the run directory as a reproducible record:
+
+```bash
+amalgamator backport \
+  --repo . --commit abc123def --target origin/release-1.0 \
+  --build "make -j" --test "make check"
+
+# Multi-target and dry-run (validates without LLM)
+amalgamator backport --repo . --commit abc123 --target origin/release-1.0 --target origin/release-1.1 --dry-run
+```
+
+The effective YAML is written to `runs/<issue>_<timestamp>/case.effective.yaml`
+(and copied per-target beside `dossier.md`/`candidate.patch`). The committed case
+file remains the reviewable audit artifact; YAML becomes a record instead of an input.
+
 ### 4. Review the result
 
 ```
