@@ -850,3 +850,50 @@ def load_multi_target_config(
     claude_config.context_length = bug_fix_config.context_length
 
     return targets, bug_fix_config, claude_config, workdir, source_path
+
+
+def load_multi_target_config_from_dict(
+    config: dict[str, Any],
+    config_dir: str = "",
+    models_path: str | None = None,
+) -> tuple[list[TargetSpec], BugFixConfig, ClaudeConfig, str, str]:
+    """Load config from an in-memory dict with multi-target support.
+
+    Mirrors :func:`load_multi_target_config` but accepts a pre-built dict
+    instead of a file path. Used by the no-YAML CLI invocation.
+    """
+    from common.model_registry import find_registry
+
+    # Work on a shallow copy so caller retains original branches layout.
+    cfg = dict(config)
+    # Ensure nested branches dict is copied as well.
+    if "branches" in cfg and isinstance(cfg["branches"], dict):
+        cfg["branches"] = dict(cfg["branches"])
+
+    targets = parse_targets(cfg)
+
+    cfg.setdefault("branches", {})
+    cfg["branches"].pop("targets", None)
+    cfg["branches"]["target"] = targets[0].branch
+
+    output_section = cfg.get("output", {})
+    if not isinstance(output_section, dict):
+        output_section = {}
+    output_dir = expand_path(output_section.get("directory"), "./runs")
+
+    registry = find_registry(config_dir=config_dir, explicit_path=models_path)
+    profiles = resolve_pipeline_profiles(cfg, registry)
+
+    bug_fix_config, workdir, source_path = parse_bug_fix_config(
+        cfg,
+        config_dir=config_dir,
+        registry=registry,
+        profiles=profiles,
+    )
+    claude_config = parse_claude_config(
+        cfg, output_dir, registry=registry, profiles=profiles
+    )
+    claude_config.command_timeout = bug_fix_config.command_timeout
+    claude_config.context_length = bug_fix_config.context_length
+
+    return targets, bug_fix_config, claude_config, workdir, source_path

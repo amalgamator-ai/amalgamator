@@ -20,6 +20,29 @@ Direct aliases are also installed: `amalgamator-backport`, `amalgamator-scan`,
 `amalgamator-dossier` (each delegates to the same underlying main). Run
 `amalgamator --help` or `amalgamator <subcommand> --help` for details.
 
+### No-YAML backport invocation
+
+The backport pipeline can be invoked without a case YAML file:
+
+```bash
+amalgamator backport \
+  --repo . --commit abc123def --target origin/release-1.0 \
+  --build "make -j" --test "make check"
+
+# Multi-target (repeatable --target)
+amalgamator backport \
+  --repo . --commit abc123def \
+  --target origin/release-1.0 --target origin/release-1.1 \
+  --build "make -j" --test "make check"
+
+# Validate without running LLM
+amalgamator backport --repo . --commit abc123 --target origin/release-1.0 --dry-run
+```
+
+Flags mirror the case YAML schema: `--repo` (alias `--source-path`), `--commit`/`--patch` (mutually exclusive), `--target` (repeatable), `--source-branch` (alias `--source`), `--build`, `--test`, `--lint`, `--file-check-command`, `--issue-id`, `--bug-description`, `--workdir`, `--build-subdir`, `--model`, `--models`, and `--dry-run`. `--commit`/`--patch` and `--target` are required in flag mode; mixing a positional `case.yaml` with flags is an error.
+
+When invoked with flags, the pipeline emits the effective case YAML to `runs/<issue>_<timestamp>/case.effective.yaml` (and a per-target copy beside each `dossier.md`/`candidate.patch`) so the YAML becomes a reproducible audit record rather than an input. The audit story is unchanged — the committed case file remains the reviewable artifact.
+
 Legacy module invocation (from the repository root with `uv run`):
 
 | Command | Purpose |

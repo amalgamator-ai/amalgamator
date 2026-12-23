@@ -11,6 +11,7 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import glob
@@ -10383,6 +10384,8 @@ def run_targets(
         sanitized = _sanitize_ref(spec.branch)
         target_run_dir = os.path.join(parent_run_dir, sanitized)
         os.makedirs(target_run_dir, exist_ok=True)
+        # Copy effective case YAML per-target for audit alongside dossier.md.
+        _maybe_copy_effective_yaml(parent_run_dir, target_run_dir)
 
         log.info(
             "=== Target %d/%d: %s (issue_id=%s) ===",
@@ -10630,6 +10633,213 @@ def run_targets(
     return results
 
 
+def _add_no_yaml_flags(parser) -> None:
+    """Add no-YAML invocation flags to *parser*."""
+    parser.add_argument(
+        "--repo", dest="repo", help="Repository path (alias: --source-path)"
+    )
+    parser.add_argument("--source-path", dest="repo", help=argparse.SUPPRESS)
+    parser.add_argument("--commit", dest="commit", help="Fix commit SHA")
+    parser.add_argument("--patch", dest="patch", help="Path to patch file")
+    parser.add_argument(
+        "--target",
+        dest="target",
+        action="append",
+        default=None,
+        help="Target branch (repeatable for multi-target)",
+    )
+    parser.add_argument("--source-branch", dest="source_branch", help="Source branch")
+    parser.add_argument("--source", dest="source_branch", help=argparse.SUPPRESS)
+    parser.add_argument("--build", dest="build", help="Build command")
+    parser.add_argument("--test", dest="test", help="Test command")
+    parser.add_argument("--lint", dest="lint", help="Lint command")
+    parser.add_argument("--file-check-command", dest="file_check_command")
+    parser.add_argument("--issue-id", dest="issue_id", help="Issue identifier")
+    parser.add_argument("--bug-description", dest="bug_description")
+    parser.add_argument("--workdir", dest="workdir", help="Worktree directory")
+    parser.add_argument("--build-subdir", dest="build_subdir")
+    parser.add_argument(
+        "--model", dest="model", help="Model profile id or bare model name"
+    )
+    parser.add_argument(
+        "--models", metavar="PATH", help="Explicit model registry (overrides discovery)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Validate config and print plan without running LLM",
+    )
+
+
+def _has_flag_mode(args) -> bool:
+    """True when any no-YAML flag was supplied."""
+    flag_attrs = (
+        "repo",
+        "commit",
+        "patch",
+        "source_branch",
+        "build",
+        "test",
+        "lint",
+        "file_check_command",
+        "issue_id",
+        "bug_description",
+        "workdir",
+        "build_subdir",
+        "model",
+    )
+    if any(getattr(args, attr, None) not in (None, "") for attr in flag_attrs):
+        return True
+    return bool(getattr(args, "target", None))
+
+
+def _config_dict_from_flags(args) -> dict[str, Any]:
+    """Build a case-YAML-equivalent dict from parsed flag args."""
+    repo = getattr(args, "repo", None) or "."
+    targets = getattr(args, "target", None) or []
+    commit = getattr(args, "commit", None)
+    patch = getattr(args, "patch", None)
+    source_branch = getattr(args, "source_branch", None) or "origin/main"
+    issue_id = getattr(args, "issue_id", None)
+    bug_description = getattr(args, "bug_description", None)
+    build_cmd = getattr(args, "build", None)
+    test_cmd = getattr(args, "test", None)
+    lint_cmd = getattr(args, "lint", None)
+    file_check = getattr(args, "file_check_command", None)
+    workdir = getattr(args, "workdir", None)
+    build_subdir = getattr(args, "build_subdir", None)
+    model = getattr(args, "model", None)
+
+    # Default issue_id / bug_description when not supplied.
+    if not issue_id:
+        if commit:
+            first_target = _sanitize_ref(targets[0]) if targets else "target"
+            issue_id = f"{commit[:12]}-to-{first_target}"
+        elif patch:
+            base = os.path.splitext(os.path.basename(patch))[0] or "patch"
+            first_target = _sanitize_ref(targets[0]) if targets else "target"
+            issue_id = f"{base}-to-{first_target}"
+        else:
+            issue_id = "backport"
+    if not bug_description:
+        if commit:
+            bug_description = (
+                f"Backport {commit} to {', '.join(targets) if targets else 'target'}"
+            )
+        elif patch:
+            bug_description = (
+                f"Backport {patch} to {', '.join(targets) if targets else 'target'}"
+            )
+        else:
+            bug_description = (
+                f"Backport to {', '.join(targets) if targets else 'target'}"
+            )
+
+    branches: dict[str, Any] = {"source": source_branch}
+    if len(targets) == 1:
+        branches["target"] = targets[0]
+    else:
+        branches["targets"] = list(targets)
+
+    fix: dict[str, Any] = {}
+    if commit:
+        fix["commit"] = commit
+    elif patch:
+        fix["patch"] = patch
+
+    build: dict[str, Any] = {}
+    if build_cmd is not None:
+        build["command"] = build_cmd
+    if test_cmd is not None:
+        build["test_command"] = test_cmd
+    if lint_cmd is not None:
+        build["lint_command"] = lint_cmd
+    if file_check is not None:
+        build["file_check_command"] = file_check
+
+    repo_section: dict[str, Any] = {"source_path": repo}
+    if workdir:
+        repo_section["workdir"] = workdir
+    if build_subdir:
+        repo_section["build_subdir"] = build_subdir
+
+    cfg: dict[str, Any] = {
+        "issue_id": issue_id,
+        "bug_description": bug_description,
+        "repository": repo_section,
+        "branches": branches,
+        "fix": fix,
+        "build": build,
+    }
+    if model:
+        cfg["model"] = model
+    return cfg
+
+
+def _print_dry_run_plan(
+    targets: list[TargetSpec],
+    base_config: BugFixConfig,
+    claude_config: ClaudeConfig,
+    workdir: str,
+    source_path: str,
+    registry,
+) -> None:
+    """Print dry-run plan to stdout."""
+    fix_desc = base_config.source_fix_commit or base_config.fix_patch or "?"
+    model_name = getattr(claude_config, "model", "") or ""
+    profile_id = ""
+    if getattr(claude_config, "profile", None) is not None:
+        profile_id = getattr(claude_config.profile, "id", "") or model_name
+    else:
+        profile_id = model_name
+    registry_desc = ""
+    if registry is not None and getattr(registry, "source_path", None):
+        registry_desc = str(registry.source_path)
+    elif registry is not None:
+        registry_desc = "discovered"
+    else:
+        registry_desc = "none (legacy fallback)"
+
+    print("DRY RUN \u2014 configuration valid")
+    print(f"  repo: {source_path}")
+    print(f"  workdir: {workdir}")
+    print(f"  source: {base_config.source_branch}")
+    print(f"  targets: {[t.branch for t in targets]}")
+    print(f"  fix: {fix_desc}")
+    print(f"  build: {base_config.build_command or '(none)'}")
+    print(f"  test: {base_config.test_command or '(none)'}")
+    print(f"  lint: {base_config.lint_command or '(none)'}")
+    print(f"  model: {profile_id}")
+    print(f"  registry: {registry_desc}")
+
+
+def _emit_effective_yaml(
+    config_dict: dict[str, Any],
+    parent_run_dir: str,
+) -> None:
+    """Write effective case YAML to parent run dir for audit."""
+    try:
+        import yaml
+
+        out = os.path.join(parent_run_dir, "case.effective.yaml")
+        with open(out, "w", encoding="utf-8") as f:
+            yaml.safe_dump(config_dict, f, sort_keys=False)
+        log.info("Effective case YAML written to %s", out)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Failed to write effective case YAML: %s", e)
+
+
+def _maybe_copy_effective_yaml(parent_run_dir: str, target_run_dir: str) -> None:
+    """Copy parent effective YAML into per-target dir alongside dossier."""
+    src = os.path.join(parent_run_dir, "case.effective.yaml")
+    if os.path.exists(src):
+        try:
+            shutil.copy(src, os.path.join(target_run_dir, "case.effective.yaml"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Failed to copy effective YAML to %s: %s", target_run_dir, e)
+
+
 def main(argv=None) -> int:
     import argparse
 
@@ -10638,27 +10848,98 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Port a bug fix using a pipeline configuration."
     )
-    parser.add_argument("config", help="Pipeline YAML/JSON configuration")
     parser.add_argument(
-        "--models", metavar="PATH", help="Explicit model registry (overrides discovery)"
+        "config",
+        nargs="?",
+        default=None,
+        help="Pipeline YAML/JSON configuration",
     )
+    _add_no_yaml_flags(parser)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
+    has_flags = _has_flag_mode(args)
+    has_config = args.config is not None
+
+    if has_config and has_flags:
+        parser.error(
+            "cannot mix positional case file with --repo/--commit/--target flags"
+        )
+    if not has_config and not has_flags:
+        parser.error(
+            "must provide either a case file or --commit/--patch with --target"
+        )
+
+    config_dict: dict[str, Any] | None = None
+    config_dir = ""
+    yaml_basename = "case"
+    # Resolve config loading for both modes.
     try:
-        targets, base_config, claude_config, workdir, source_path = (
-            load_multi_target_config(
-                args.config,
+        if has_flags:
+            # Validate mutually exclusive commit/patch.
+            if args.commit and args.patch:
+                parser.error("--commit and --patch are mutually exclusive")
+            if not args.commit and not args.patch:
+                parser.error("must provide --commit or --patch in flag mode")
+            if not args.target:
+                parser.error("--target is required in flag mode (repeatable)")
+            config_dict = _config_dict_from_flags(args)
+            repo_val = getattr(args, "repo", None) or "."
+            # config_dir for relative patch resolution: cwd when flag mode.
+            config_dir = (
+                os.path.abspath(repo_val) if os.path.isdir(repo_val) else os.getcwd()
+            )
+            # For explicit --patch path validation, use cwd-based resolution
+            # via config_loader helpers.
+            targets, base_config, claude_config, workdir, source_path = __import__(
+                "auto_bug_fix.config_loader",
+                fromlist=["load_multi_target_config_from_dict"],
+            ).load_multi_target_config_from_dict(
+                config_dict,
+                config_dir=config_dir,
                 models_path=args.models,
             )
-        )
+            yaml_basename = f"{config_dict.get('issue_id', 'case')}"
+        else:
+            assert args.config is not None
+            targets, base_config, claude_config, workdir, source_path = (
+                load_multi_target_config(
+                    args.config,
+                    models_path=args.models,
+                )
+            )
+            # Load raw dict for effective YAML emission.
+            from auto_bug_fix.config_loader import load_config_file
+
+            try:
+                config_dict = load_config_file(args.config)
+            except Exception:
+                config_dict = None
+            config_dir = str(Path(args.config).resolve().parent)
+            yaml_basename = os.path.splitext(os.path.basename(args.config))[0]
     except (ConfigError, RegistryError, OSError) as e:
         parser.error(str(e))
 
-    yaml_basename = os.path.splitext(os.path.basename(args.config))[0]
     run_timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     parent_run_dir = os.path.join("runs", f"{yaml_basename}_{run_timestamp}")
     os.makedirs(parent_run_dir, exist_ok=True)
+
+    # Emit effective case YAML for audit (parent + per-target copies later).
+    if config_dict is not None:
+        _emit_effective_yaml(config_dict, parent_run_dir)
+
+    if getattr(args, "dry_run", False):
+        # Resolve registry for display; already validated via load path.
+        try:
+            from common.model_registry import find_registry as _find_registry
+
+            _registry = _find_registry(config_dir=config_dir, explicit_path=args.models)
+        except Exception:
+            _registry = None
+        _print_dry_run_plan(
+            targets, base_config, claude_config, workdir, source_path, _registry
+        )
+        return 0
 
     log_path = os.path.join(parent_run_dir, "run_log.txt")
     log_file = open(  # noqa: SIM115 (tee target, closed at end of main)
