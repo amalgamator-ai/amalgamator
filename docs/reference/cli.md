@@ -1,12 +1,26 @@
 # CLI entry points
 
-Run all commands from the **Amalgamator repository root** unless noted. Prefer
-`uv run python -m ...` so the locked environment is used.
-
 Inspect live flags with `--help` on each module; this page is a map, not a
 duplicate of every option.
 
 ## Bug-fix backporting
+
+Preferred entry points (after `pip install -e .` or `pipx install amalgamator`):
+
+| Command | Purpose |
+|---------|---------|
+| `amalgamator backport <case.yaml>` | Run the backport pipeline |
+| `amalgamator backport <case.yaml> --models PATH` | Explicit model registry |
+| `amalgamator scan --config <scan.yaml>` | Scan refs for a missing fix |
+| `amalgamator scan --config <scan.yaml> --output report.json` | Also write JSON report |
+| `amalgamator generate-config --config <scan.yaml> --mode generate --output-dir DIR` | Emit backport cases |
+| `amalgamator dossier <dossier.md>` | Render `dossier_human.md` from a dossier |
+
+Direct aliases are also installed: `amalgamator-backport`, `amalgamator-scan`,
+`amalgamator-dossier` (each delegates to the same underlying main). Run
+`amalgamator --help` or `amalgamator <subcommand> --help` for details.
+
+Legacy module invocation (from the repository root with `uv run`):
 
 | Command | Purpose |
 |---------|---------|
@@ -15,6 +29,7 @@ duplicate of every option.
 | `python -m backport_scanner.run_scanner --config <scan.yaml>` | Scan refs for a missing fix |
 | `python -m backport_scanner.run_scanner --config <scan.yaml> --output report.json` | Also write JSON report |
 | `python -m backport_scanner.generate_config --config <scan.yaml> --mode generate --output-dir DIR` | Emit backport cases |
+| `python -m auto_bug_fix.dossier_human <dossier.md>` | Render `dossier_human.md` |
 
 ## GPU — config and profiling
 

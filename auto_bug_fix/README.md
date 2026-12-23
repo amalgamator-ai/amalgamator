@@ -320,12 +320,14 @@ throughout the pipeline.
 ### 3. Run it
 
 ```bash
-# From the repository root (the directory containing auto_bug_fix/):
+# Preferred — after pip install (pipx or pip install -e .):
+amalgamator backport my-backport/case.yaml
+amalgamator backport my-backport/case.yaml --models /path/to/shared-models.yaml
+amalgamator backport --help
+
+# Alternative from the repository root:
 python -m auto_bug_fix.run_bug_fix my-backport/case.yaml
-
-# Or select a registry stored elsewhere:
 python -m auto_bug_fix.run_bug_fix my-backport/case.yaml --models /path/to/shared-models.yaml
-
 python -m auto_bug_fix.run_bug_fix --help
 ```
 
@@ -713,6 +715,11 @@ python -m auto_bug_fix.run_bug_fix path/to/config.yaml
 ```
 
 Run from the directory *containing* `auto_bug_fix/` — the `-m` invocation needs the package on the path.
+
+> **Note:** After `pip install -e .` (or `pipx install amalgamator`) the
+> `cp -r` workaround is no longer needed — use the installed console scripts
+> (`amalgamator backport`, `amalgamator scan`, `amalgamator dossier`) from any
+> directory.
 
 Audit the external surface any time with `grep -rnE "^\s*(from|import) (common|auto_code_gen)" auto_bug_fix/*.py` — shared infrastructure comes from `common`, not `auto_code_gen`.
 

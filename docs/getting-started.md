@@ -38,8 +38,16 @@ For development (tests and lint tools):
 uv sync --extra test --extra dev --locked --python 3.12
 ```
 
-Run modules from the repository root with either an activated environment or
-`uv run`:
+After install, the console scripts are available directly:
+
+```bash
+amalgamator --help
+amalgamator backport --help
+amalgamator scan --help
+amalgamator dossier --help
+```
+
+From a checkout without installing, run modules from the repository root:
 
 ```bash
 uv run python -m auto_bug_fix.run_bug_fix --help
@@ -86,7 +94,9 @@ mkdir -p my-backport
 cp auto_bug_fix/configs/example_models.yaml my-backport/models.yaml
 cp auto_bug_fix/configs/example_backport.yaml my-backport/case.yaml
 # Edit both files for your provider, repo, fix SHA, and build/test commands.
-uv run python -m auto_bug_fix.run_bug_fix my-backport/case.yaml
+amalgamator backport my-backport/case.yaml
+# Alternative from a checkout without install:
+# uv run python -m auto_bug_fix.run_bug_fix my-backport/case.yaml
 ```
 
 Review `runs/<case>_<timestamp>/` — start with each target's `dossier.md` and
@@ -97,7 +107,9 @@ Review `runs/<case>_<timestamp>/` — start with each target's `dossier.md` and
 ```bash
 cp auto_bug_fix/configs/example_models.yaml models.yaml
 # Write a scan YAML (see backporting/scanning.md), then:
-uv run python -m backport_scanner.run_scanner --config my_scan.yaml
+amalgamator scan --config my_scan.yaml
+# Alternative from a checkout without install:
+# uv run python -m backport_scanner.run_scanner --config my_scan.yaml
 ```
 
 ## Next steps
